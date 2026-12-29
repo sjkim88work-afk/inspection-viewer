@@ -1,0 +1,7 @@
+__pycache__/
+.pytest_cache/
+.DS_Store
+배포/
+연결폴더.txt
+검사기준서_데이터/
+*.db
