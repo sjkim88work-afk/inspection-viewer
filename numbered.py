@@ -25,7 +25,7 @@ def _fit(items, font, width):
     return f"적용 품번 {len(items)}건" if items else "적용 품번 없음"
 
 
-def make_pdf(pages, balloons, stamp, items, title) -> bytes:
+def make_pdf(pages, balloons, stamp, items, title, logo=None) -> bytes:
     """pages: PNG 경로 목록, balloons: [{no,page,x,y}], stamp·items: 각 쪽 아래에 찍을 문서 정보와 적용 품번"""
     out = []
     for i, path in enumerate(pages, 1):
@@ -45,7 +45,12 @@ def make_pdf(pages, balloons, stamp, items, title) -> bytes:
         # 도면을 가리지 않도록 아래에 여백을 붙여 문서 정보를 찍는다
         font, korean = _font(round(long * .011))
         row = round(long * .02)
-        lines = [_fit(items, font, im.width - row), f"{stamp}   {i}/{len(pages)}"]
+        mark = None
+        if logo:
+            with Image.open(logo) as src:
+                mark = src.convert("RGBA")
+            mark.thumbnail((im.width // 4, row * 2))
+        lines = [_fit(items, font, im.width - row * 2 - (mark.width if mark else 0)), f"{stamp}   {i}/{len(pages)}"]
         page = Image.new("RGB", (im.width, im.height + row * 5 // 2), "white")
         page.paste(im)
         pen = ImageDraw.Draw(page)
@@ -53,6 +58,8 @@ def make_pdf(pages, balloons, stamp, items, title) -> bytes:
             if not korean:
                 text = text.encode("ascii", "replace").decode()
             pen.text((row / 2, im.height + row * (k + .75)), text, fill=RED, font=font, anchor="lm")
+        if mark:
+            page.paste(mark, (im.width - mark.width - row // 2, im.height + (row * 5 // 2 - mark.height) // 2), mark)
         out.append(page)
     buf = io.BytesIO()
     # 긴 변을 A3(420mm)에 맞춘다

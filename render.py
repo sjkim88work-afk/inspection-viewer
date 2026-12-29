@@ -37,6 +37,22 @@ def _pdf(src, outdir):
             pdf.close()
 
 
+def render_picture(f, out: Path, size, trim=False) -> None:
+    """로고나 서명을 투명 배경을 살려 PNG로 저장한다. trim이면 둘레의 빈 여백을 잘라낸다."""
+    try:
+        with Image.open(f, formats=("PNG", "JPEG")) as im:
+            im = ImageOps.exif_transpose(im).convert("RGBA")
+            if trim:
+                ink = Image.alpha_composite(Image.new("RGBA", im.size, "white"), im).convert("L").point(lambda v: 255 * (v < 200))
+                if not ink.getbbox():
+                    raise ValueError("빈 그림")
+                im = im.crop(ink.getbbox())
+            im.thumbnail(size)
+            im.save(out)
+    except Exception as e:
+        raise ValueError("그림을 읽을 수 없습니다. 내용이 있는 PNG나 JPG 파일을 선택하세요.") from e
+
+
 def _image(src, outdir):
     # 경로로 열면 Pillow가 회전 정보가 있는 압축 안 된 TIF를 깨뜨려 읽으므로 파일 객체로 연다
     with open(src, "rb") as f, Image.open(f, formats=("PNG", "JPEG", "TIFF")) as im:

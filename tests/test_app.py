@@ -576,3 +576,192 @@ def test_too_many_or_broken_tif_rejected(c, share):
     cut = tif(Image.effect_noise((600, 600), 90)).getvalue()[:5000]
     assert drawing(c, file=io.BytesIO(cut), name="a.tif").status_code == 400
     assert list((share / "drawings").iterdir()) == []
+
+
+# ── 회사 로고 ──
+def logo_file(size=(2400, 600), mode="RGBA", fmt="PNG"):
+    b = io.BytesIO(); Image.new(mode, size, (0, 60, 200, 255)[:len(mode)]).save(b, fmt); b.seek(0)
+    return b
+
+
+def put_logo(c, f=None, name="로고.png"):
+    return c.put("/api/logo", data={"file": (f or logo_file(), name)})
+
+
+def test_logo_is_shared_and_visible_before_login(app, c):
+    state = lambda x: x.get("/api/state").json["logo"]
+    assert state(c) is None
+    assert put_logo(c).status_code == 200
+    guest = app.test_client()
+    url = f"/logo/{state(guest)}.png"
+    im = Image.open(io.BytesIO(guest.get(url).data))
+    assert im.size == (1200, 300) and im.mode == "RGBA"
+    assert put_logo(c, logo_file((100, 50), "RGB", "JPEG"), "a.jpg").status_code == 200
+    assert guest.get(url).status_code == 404            # 예전 로고 주소
+    assert c.delete("/api/logo").status_code == 200
+    assert state(guest) is None
+
+
+def test_logo_route_does_not_expose_drawings(app, c):
+    drawing(c); put_logo(c)
+    folder = c.get("/api/drawings").json[0]["revs"][0]["folder"]
+    assert app.test_client().get(f"/logo/{folder}.png").status_code == 404
+
+
+def test_only_admin_changes_logo(app, c):
+    e = account(app, c, "editor")
+    assert put_logo(e).status_code == 403
+    assert e.delete("/api/logo").status_code == 403
+
+
+def test_bad_logo_rejected_and_old_kept(c, share):
+    put_logo(c); before = c.get("/api/state").json["logo"]; n = len(list((share / "drawings").iterdir()))
+    for f, name in ((io.BytesIO(b"x"), "a.png"), (io.BytesIO(b"<svg/>"), "a.svg")):
+        r = put_logo(c, f, name)
+        assert r.status_code == 400 and "PNG" in r.json["error"]
+    assert c.put("/api/logo", data={}).status_code == 400
+    assert c.get("/api/state").json["logo"] == before
+    assert len(list((share / "drawings").iterdir())) == n
+
+
+def test_logo_works_with_data_made_by_v1_0_0(app, c, share, tmp_path):
+    import db
+    st = db.Store(share, tmp_path / "old"); base, tmp = st.checkout()
+    con = db.connect(tmp); [con.execute(f"DROP TABLE IF EXISTS {t}") for t in ("settings", "signatures", "signs")]; con.commit(); con.close(); st.publish(base, tmp)
+    assert c.get("/api/state").json["logo"] is None
+    assert c.get("/api/state").json["connected"] is True
+    rid = drawing(c).json["rev_id"]; number(c, rid, [B1], 0)
+    assert c.get(f"/numbered/{rid}/0.pdf").status_code == 200
+    assert put_logo(c).status_code == 200
+    assert c.get("/api/state").json["logo"]
+
+
+def test_logo_on_numbered_pdf(c):
+    import pypdfium2 as pdfium
+    rid = drawing(c, file=img(size=(1600, 1200))).json["rev_id"]; number(c, rid, [B1], 0)
+    def corner():
+        im = pdfium.PdfDocument(c.get(f"/numbered/{rid}/0.pdf").data)[0].render(scale=1).to_pil().convert("RGB")
+        px = im.crop((int(im.width * .8), int(im.height * .96), im.width, im.height)).get_flattened_data()
+        return sum(p[2] > 150 and p[0] < 60 for p in px)
+    assert corner() == 0
+    put_logo(c)
+    assert corner() > 50
+
+
+# ── 결재란·서명 ──
+def sign_image(c):
+    im = Image.new("RGB", (800, 400), "white"); im.paste((0, 0, 0), (300, 150, 500, 250))
+    b = io.BytesIO(); im.save(b, "PNG"); b.seek(0)
+    return c.put("/api/me/signature", data={"file": (b, "서명.png")})
+
+
+def ready(c):
+    """결재할 수 있는 기준서를 만든다."""
+    d = drawing(c).json
+    number(c, d["rev_id"], [B1], 0)
+    pid = part(c, drawing_id=d["id"]).json["id"]
+    r = c.put(f"/api/parts/{pid}/items", json={"items": [{"no": 1, "name": "길이", "spec": "10"}], "version": 0, "reason": "제정"})
+    assert r.status_code == 200, r.json
+    return pid, d
+
+
+def get(c, pid): return c.get(f"/api/parts/{pid}").json
+
+
+def sign(c, pid, slot="작성", on=True, stamp=None):
+    return c.put(f"/api/parts/{pid}/sign", json={"slot": slot, "on": on, "stamp": stamp or get(c, pid)["stamp"]})
+
+
+def signed(c, pid): return {a["slot"]: a.get("name") for a in get(c, pid)["approvals"]}
+
+
+def test_sign_and_show_to_viewer(app, c):
+    pid, _ = ready(c)
+    assert signed(c, pid) == {"작성": None, "검토": None, "승인": None}
+    r = sign(c, pid)
+    assert r.status_code == 400 and "서명" in r.json["error"]          # 서명을 등록하기 전
+    assert sign_image(c).status_code == 200
+    assert sign(c, pid).status_code == 200
+    v = account(app, c, "viewer")
+    assert signed(v, pid) == {"작성": ADMIN["name"], "검토": None, "승인": None}
+    folder = get(v, pid)["approvals"][0]["folder"]
+    im = Image.open(io.BytesIO(v.get(f"/sign/{folder}.png").data))
+    assert im.width < 300 and im.height < 200                           # 둘레의 빈 여백은 잘라낸다
+    assert app.test_client().get(f"/sign/{folder}.png").status_code == 401
+    assert "결재" in get(c, pid)["history"][0]["change"]
+
+
+def test_signature_drops_when_content_changes(c):
+    pid, d = ready(c); sign_image(c); sign(c, pid)
+    p = get(c, pid)
+    assert c.put(f"/api/parts/{pid}/items", json={"items": [{"no": 1, "name": "길이", "spec": "11"}], "version": p["version"], "reason": "변경"}).status_code == 200
+    assert signed(c, pid)["작성"] is None
+    sign(c, pid); assert signed(c, pid)["작성"]
+    assert number(c, d["rev_id"], [{**B1, "x": .9}], 1, "이동").status_code == 200
+    assert signed(c, pid)["작성"] is None
+
+
+def test_cannot_sign_content_changed_after_viewing(c):
+    pid, _ = ready(c); sign_image(c); old = get(c, pid)["stamp"]
+    c.put(f"/api/parts/{pid}/items", json={"items": [{"no": 1, "name": "길이", "spec": "12"}], "version": get(c, pid)["version"], "reason": "변경"})
+    assert sign(c, pid, stamp=old).status_code == 409
+
+
+def test_cannot_sign_unchecked_spec(c):
+    pid, d = ready(c); sign_image(c)
+    r = c.post(f"/api/drawings/{d['id']}/revs", data={"rev": "B", "current": "1", "file": (img(), "b.png")})
+    assert r.status_code == 200, r.json
+    assert sign(c, pid).status_code == 400
+
+
+def test_only_own_signature(app, c):
+    pid, _ = ready(c); sign_image(c); sign(c, pid)
+    e = account(app, c, "editor"); sign_image(e)
+    assert sign(e, pid).status_code == 403                              # 다른 사람의 서명을 덮어쓸 수 없다
+    assert sign(e, pid, on=False).status_code == 403
+    assert sign(e, pid, "검토").status_code == 200
+    assert sign(c, pid, "검토", on=False).status_code == 200            # 관리자는 취소할 수 있다
+    assert signed(c, pid) == {"작성": ADMIN["name"], "검토": None, "승인": None}
+    v = account(app, c, "viewer", "user2")
+    assert sign(v, pid, "승인").status_code == 403 and sign_image(v).status_code == 403
+
+
+def test_new_signature_image_keeps_signed_documents(c):
+    pid, _ = ready(c); sign_image(c); sign(c, pid)
+    before = get(c, pid)["approvals"][0]["folder"]
+    sign_image(c)
+    assert get(c, pid)["approvals"][0]["folder"] == before
+    assert c.get("/api/settings").json["signature"] != before
+    assert c.delete("/api/me/signature").status_code == 200
+    assert c.get(f"/sign/{before}.png").status_code == 200
+
+
+def test_print_settings(app, c):
+    assert c.get("/api/settings").json == {"slots": ["작성", "검토", "승인"], "paper": "A4", "orient": "portrait", "signature": None}
+    good = {"slots": ["담당", "팀장"], "paper": "A3", "orient": "landscape"}
+    assert c.put("/api/settings", json=good).status_code == 200
+    e = account(app, c, "editor")
+    assert e.get("/api/settings").json == {**good, "signature": None}
+    assert e.put("/api/settings", json=good).status_code == 403
+    for bad in ({"slots": ["가", "가"]}, {"slots": [str(i) for i in range(7)]}, {"slots": ["가" * 11]}, {"slots": "가"}, {"paper": "B5"}, {"orient": "x"}):
+        assert c.put("/api/settings", json={**good, **bad}).status_code == 400, bad
+    assert c.put("/api/settings", json={**good, "slots": []}).status_code == 200   # 결재란을 쓰지 않음
+
+
+def test_approvals_work_with_data_made_by_v1_0_0(c, share, tmp_path):
+    import db
+    pid, _ = ready(c)
+    st = db.Store(share, tmp_path / "old"); base, tmp = st.checkout(); con = db.connect(tmp)
+    for t in ("settings", "signatures", "signs"):
+        con.execute(f"DROP TABLE {t}")
+    con.commit(); con.close(); st.publish(base, tmp)
+    assert signed(c, pid)["작성"] is None and c.get("/api/settings").json["paper"] == "A4"
+    assert sign_image(c).status_code == 200 and sign(c, pid).status_code == 200
+
+
+def test_new_admin_does_not_inherit_signature(app, c, share, tmp_path):
+    import db
+    sign_image(c)
+    db.Store(share, tmp_path / "r").reset_admin()
+    n = app.test_client(); assert n.post("/api/setup", json=ADMIN).status_code == 200
+    assert n.get("/api/settings").json["signature"] is None

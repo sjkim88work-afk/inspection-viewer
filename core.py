@@ -23,7 +23,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import db
 from db import Conflict, NotConnected, Store
 from numbered import make_pdf
-from render import TYPES, render
+from render import TYPES, render, render_picture
 
 PART = {"part_no": "품번", "name": "품명", "car_model": "차종", "safety": "안전특성", "status": "상태", "note": "비고"}
 ITEM = {"name": "항목", "kind": "구분", "spec": "규격", "lower": "하한", "upper": "상한", "method": "측정방법",
@@ -248,6 +248,7 @@ def create_app(home, folder=None, demo=False):
                     g.pop("con").close()
                     g.con = db.connect(tmp)
                     try:
+                        g.con.executescript(db.ADDED)
                         out = fn(*a, **kw)
                         g.con.close()
                         st.publish(base, tmp)
@@ -275,7 +276,7 @@ def create_app(home, folder=None, demo=False):
             origin = request.headers.get("Origin")
             if origin and urlsplit(origin).netloc != request.host:
                 raise Bad("다른 사이트에서 온 요청은 처리하지 않습니다.", 403)
-        if request.path in ("/", "/api/state", "/api/connect", "/api/logout") or request.path.startswith("/static/"):
+        if request.path in ("/", "/api/state", "/api/connect", "/api/logout") or request.path.startswith(("/static/", "/logo/")):
             return
         g.con = store().open()
         if request.path in ("/api/setup", "/api/login"):
@@ -287,7 +288,7 @@ def create_app(home, folder=None, demo=False):
             need = 2   # 보기 계정은 여럿이 함께 쓸 수 있어 관리자만 바꾼다
         elif g.user["must_change"]:
             raise Bad("먼저 비밀번호를 바꿔야 합니다.", 403)
-        elif request.path.startswith("/api/users"):
+        elif request.path.startswith(("/api/users", "/api/logo")) or (request.path == "/api/settings" and request.method != "GET"):
             need = 3
         elif request.method not in ("GET", "HEAD") or request.path.startswith("/files/"):
             need = 2
@@ -327,15 +328,156 @@ def create_app(home, folder=None, demo=False):
         return send_file(Path(__file__).parent / "static" / "index.html")
 
     # ── 연결·로그인 ──
+    def added(sql, *a):
+        """v1.0.0 뒤에 더한 표를 읽는다. 예전 데이터라 표가 아직 없으면 빈 목록."""
+        try:
+            return rows(sql, *a)
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e):
+                raise
+            return []
+
+    def setting(name):
+        r = added("SELECT value FROM settings WHERE key=?", name)
+        return r[0]["value"] if r else None
+
+    def logo_folder():
+        return setting("logo")
+
+    def print_conf():
+        return {"slots": ["작성", "검토", "승인"], "paper": "A4", "orient": "portrait", **json.loads(setting("print") or "{}")}
+
+    # ── 출력·결재 설정 ──
+    @app.get("/api/settings")
+    def settings():
+        mine = added("SELECT folder FROM signatures WHERE login=?", g.user["login"])
+        return jsonify(**print_conf(), signature=mine[0]["folder"] if mine else None)
+
+    @app.put("/api/settings")
+    @write
+    def settings_save():
+        d = body()
+        slots = d.get("slots")
+        if not isinstance(slots, list):
+            raise Bad("잘못된 요청입니다.")
+        slots = [clean(s) for s in slots if clean(s)]
+        if len(slots) > 6 or len(set(slots)) < len(slots) or any(len(s) > 10 for s in slots):
+            raise Bad("결재란은 서로 다른 이름으로 6칸까지, 한 칸에 10글자까지 쓸 수 있습니다.")
+        if d.get("paper") not in ("A4", "A3") or d.get("orient") not in ("portrait", "landscape"):
+            raise Bad("용지 크기와 방향을 선택하세요.")
+        g.con.execute("INSERT OR REPLACE INTO settings VALUES('print',?)",
+                      (json.dumps({"slots": slots, "paper": d["paper"], "orient": d["orient"]}),))
+        g.con.commit()
+        return jsonify(ok=True)
+
+    @app.put("/api/me/signature")
+    @write
+    def signature_set():
+        g.con.execute("INSERT OR REPLACE INTO signatures VALUES(?,?)", (g.user["login"], picture("sign.png", (800, 400), True)))
+        g.con.commit()
+        return jsonify(ok=True)
+
+    @app.delete("/api/me/signature")
+    @write
+    def signature_delete():
+        g.con.execute("DELETE FROM signatures WHERE login=?", (g.user["login"],))
+        g.con.commit()
+        return jsonify(ok=True)
+
+    @app.get("/sign/<folder>.png")
+    def signature(folder):
+        if not re.fullmatch(r"[0-9a-f]{32}", folder):
+            abort(404)
+        return send_file(local_copy(folder, "sign.png"), max_age=86400)
+
+    def approval_state(p):
+        """결재 도장은 찍을 때의 내용에만 유효하다. 규격·기본정보·도면·번호가 바뀌면 stamp가 달라져 저절로 빠진다."""
+        cur = g.con.execute("SELECT id,version FROM revs WHERE drawing_id=? AND is_current=1", (p["drawing_id"],)).fetchone()
+        stamp = f"{p['version']}.{cur['id']}.{cur['version']}" if cur else f"{p['version']}"
+        done = {s["slot"]: s for s in added("SELECT slot,login,name,folder,at FROM signs WHERE part_id=? AND stamp=?", p["id"], stamp)}
+        return stamp, [done.get(s, {"slot": s}) for s in print_conf()["slots"]]
+
+    @app.put("/api/parts/<int:pid>/sign")
+    @write
+    def sign(pid):
+        d = body()
+        p = one("SELECT * FROM parts WHERE id=?", pid)
+        stamp, approvals = approval_state(p)
+        if d.get("stamp") != stamp:
+            raise Bad("그 사이 내용이 바뀌었습니다. 새 내용을 확인한 뒤 다시 결재하세요.", 409)
+        slot = next((a for a in approvals if a["slot"] == d.get("slot")), None)
+        if not slot:
+            raise Bad("없는 결재란입니다. 화면을 새로 여세요.")
+        mine, now = slot.get("login") in (None, g.user["login"]), datetime.now().strftime("%Y-%m-%d %H:%M")
+        if d.get("on"):
+            if not mine:
+                raise Bad(f"{slot['name']}님이 이미 결재했습니다.", 403)
+            cur = g.con.execute("SELECT id,balloons_ok FROM revs WHERE drawing_id=? AND is_current=1", (p["drawing_id"],)).fetchone()
+            if not g.con.execute("SELECT 1 FROM items WHERE part_id=?", (pid,)).fetchone():
+                raise Bad("규격표가 비어 있어 결재할 수 없습니다.")
+            if cur and (p["checked_rev_id"] != cur["id"] or not cur["balloons_ok"]):
+                raise Bad("규격표나 도면 번호가 현재 도면 기준으로 확인되지 않아 결재할 수 없습니다.")
+            sig = added("SELECT folder FROM signatures WHERE login=?", g.user["login"])
+            if not sig:
+                raise Bad("등록된 서명이 없습니다. '설정'에서 내 서명을 먼저 등록하세요.")
+            g.con.execute("INSERT OR REPLACE INTO signs VALUES(?,?,?,?,?,?,?)",
+                          (pid, slot["slot"], g.user["login"], g.user["name"], sig[0]["folder"], now, stamp))
+        else:
+            if not mine and g.user["role"] != "admin":
+                raise Bad("본인의 결재만 취소할 수 있습니다.", 403)
+            if not slot.get("login"):
+                raise Bad("결재되지 않은 칸입니다.")
+            g.con.execute("DELETE FROM signs WHERE part_id=? AND slot=?", (pid, slot["slot"]))
+        add_history(pid, p["std_rev"], f"결재{'' if d.get('on') else ' 취소'}: {slot['slot']}", author=g.user["name"])
+        g.con.commit()
+        return jsonify(ok=True)
+
+    @app.get("/logo/<folder>.png")
+    def logo(folder):
+        """로그인 화면에도 보여야 하므로 로그인 없이 열리지만, 지금 쓰는 로고만 내준다."""
+        g.con = store().open()
+        if folder != logo_folder():
+            abort(404)
+        return send_file(local_copy(folder, "logo.png"), max_age=86400)
+
+    def picture(name, size, trim=False):
+        """올린 그림을 네트워크 폴더에 저장하고 폴더 이름을 돌려준다."""
+        f = request.files.get("file")
+        if not f or not f.filename:
+            raise Bad("그림 파일을 선택하세요. PNG나 JPG를 쓸 수 있습니다.")
+        if "made" not in g:  # 충돌로 다시 실행될 때는 이미 올린 파일을 그대로 쓴다
+            dest = store().root / "drawings" / uuid.uuid4().hex
+            dest.mkdir()
+            g.made = (dest, 0)
+            try:
+                render_picture(f.stream, dest / name, size, trim)
+            except ValueError as e:
+                raise Bad(str(e))
+        return g.made[0].name
+
+    @app.put("/api/logo")
+    @write
+    def logo_set():
+        g.con.execute("INSERT OR REPLACE INTO settings VALUES('logo',?)", (picture("logo.png", (1200, 400)),))
+        g.con.commit()
+        return jsonify(ok=True)
+
+    @app.delete("/api/logo")
+    @write
+    def logo_delete():
+        g.con.execute("DELETE FROM settings WHERE key='logo'")
+        g.con.commit()
+        return jsonify(ok=True)
+
     @app.get("/api/state")
     def state():
         out = dict(demo=demo, path=link["path"], connected=False,
-                   user=None, needs_setup=False, version=None)
+                   user=None, needs_setup=False, version=None, logo=None)
         try:
             out["version"] = f"{store().id}-{store().number()}"
             g.con = store().open()
             u = load_user()
-            out.update(connected=True, needs_setup=not has_admin(),
+            out.update(connected=True, needs_setup=not has_admin(), logo=logo_folder(),
                        user=u and {k: u[k] for k in ("login", "name", "role", "must_change")})
         except NotConnected:
             pass
@@ -486,6 +628,8 @@ def create_app(home, folder=None, demo=False):
         p = one("SELECT * FROM parts WHERE id=?", pid, missing="검사기준서를 찾을 수 없습니다.")
         p["items"] = rows("SELECT * FROM items WHERE part_id=? ORDER BY no", pid)
         p["history"] = rows("SELECT * FROM history WHERE part_id=? ORDER BY id DESC", pid)
+        p["stamp"], p["approvals"] = approval_state(p)
+        p["print"] = {k: v for k, v in print_conf().items() if k != "slots"}
         p["drawing"], p["variants"], p["spec_checked"] = None, [], True
         if p["drawing_id"]:
             d = p["drawing"] = one("SELECT * FROM drawings WHERE id=?", p["drawing_id"])
@@ -734,7 +878,8 @@ def create_app(home, folder=None, demo=False):
         name = f"{n['drawing_no']} Rev {n['rev']}-{num:02d}"
         old = "" if n["is_current"] and n["latest"] else "[구버전] "
         stamp = f"{old}넘버링 도면 {name}   {n['at']} {n['author']}   출력 {datetime.now():%Y-%m-%d %H:%M}"
-        pdf = make_pdf([local_copy(n["folder"], f"{i}.png") for i in range(1, n["pages"] + 1)], n["balloons"], stamp, describe(n["parts"]), name)
+        pdf = make_pdf([local_copy(n["folder"], f"{i}.png") for i in range(1, n["pages"] + 1)], n["balloons"], stamp, describe(n["parts"]), name,
+                       logo_folder() and local_copy(logo_folder(), "logo.png"))
         return send_file(io.BytesIO(pdf), mimetype="application/pdf", as_attachment=True,
                          download_name=re.sub(r'[\\/:*?"<>|]', "_", name) + " 넘버링.pdf")
 
