@@ -1,0 +1,504 @@
+import io, sys, unicodedata
+from pathlib import Path
+import pytest
+from PIL import Image
+sys.path.insert(0, str(Path(__file__).parents[1]))
+import threading
+from db import NotConnected, Store
+from core import create_app
+
+
+ADMIN = {"login": "admin", "name": "관리자", "password": "test-pass-1"}
+
+
+def img(fmt="PNG", size=(400, 300)):
+    b = io.BytesIO(); Image.new("RGB", size, "white").save(b, fmt); b.seek(0); return b
+
+
+@pytest.fixture
+def share(tmp_path):
+    (tmp_path / "share").mkdir()
+    return Store.create(tmp_path / "share", tmp_path / "pc1").root
+
+
+@pytest.fixture
+def app(tmp_path, share): return create_app(tmp_path / "pc1", share)
+
+
+@pytest.fixture
+def c(app):
+    c = app.test_client()
+    assert c.post("/api/setup", json=ADMIN).status_code == 200
+    return c
+
+
+def drawing(c, no="D-1", rev="A", file=None, name="a.png"):
+    return c.post("/api/drawings", data={"drawing_no": no, "title": "스프링", "rev": rev, "file": (file or img(), name)})
+
+
+def new_rev(c, did, rev, **kw):
+    return c.post(f"/api/drawings/{did}/revs", data={"rev": rev, "file": (img(), "b.png"), **kw})
+
+
+def part(c, **kw):
+    d = {"part_no": "12345-67890", "name": "압축 스프링", "car_model": "QL"} | kw
+    return c.post("/api/parts", json=d)
+
+
+ITEM = {"no": 1, "name": "F1", "spec": "497.9~529.7", "lower": "497.9", "upper": "529.7", "gauge": "하중시험기"}
+
+
+def save(c, pid, items, version, **kw):
+    return c.put(f"/api/parts/{pid}/items", json={"items": items, "version": version, "std_rev": "00", "reason": "제정"} | kw)
+
+
+@pytest.mark.parametrize("q", ["12345-67890", "1234567890", "스프링", "ql", "ql 스프링", unicodedata.normalize("NFD", "스프링")])
+def test_search(c, q):
+    part(c)
+    assert len(c.get("/api/parts", query_string={"q": q}).json) == 1
+    assert c.get("/api/parts", query_string={"q": "없는것"}).json == []
+
+
+def test_obsolete_hidden(c):
+    part(c, status="폐지")
+    assert c.get("/api/parts").json == []
+    assert len(c.get("/api/parts?all=1").json) == 1
+
+
+def test_duplicate_part_rejected_but_other_car_ok(c):
+    assert part(c).status_code == 200
+    assert part(c).status_code == 400
+    assert part(c, car_model="CK").status_code == 200
+
+
+def account(app, c, role, login="user1", name="홍길동"):
+    """계정을 만들고 로그인한 클라이언트를 돌려준다."""
+    r = c.post("/api/users", json={"login": login, "name": name, "role": role, "password": "first-pass-1"})
+    assert r.status_code == 200, r.json
+    v = app.test_client()
+    assert v.post("/api/login", json={"login": login, "password": "first-pass-1"}).status_code == 200
+    if role != "viewer":
+        assert v.get("/api/parts").status_code == 403   # 비밀번호를 바꾸기 전
+        assert v.put("/api/me/password", json={"old": "first-pass-1", "new": "second-pass-1"}).status_code == 200
+    return v
+
+
+def test_nothing_visible_without_login(app, c):
+    r = drawing(c).json
+    rev = c.get("/api/drawings").json[0]["revs"][0]
+    v = app.test_client()
+    for url in ("/api/parts", "/api/drawings", "/api/users", f"/pages/{rev['folder']}/1.png", f"/files/{r['rev_id']}"):
+        assert v.get(url).status_code == 401, url
+    assert part(v).status_code == 401
+
+
+def test_viewer_can_only_view(app, c):
+    d = drawing(c).json
+    pid = part(c, drawing_id=d["id"]).json["id"]
+    rev = c.get("/api/drawings").json[0]["revs"][0]
+    v = account(app, c, "viewer")
+    assert v.get(f"/api/parts/{pid}").status_code == 200
+    assert v.get(f"/pages/{rev['folder']}/1.png").status_code == 200
+    assert v.get(f"/files/{d['rev_id']}").status_code == 403
+    assert v.get("/api/users").status_code == 403
+    assert v.put("/api/me/password", json={"old": "first-pass-1", "new": "second-pass-1"}).status_code == 403
+    for r in (part(v, part_no="X"), v.put(f"/api/parts/{pid}", json={}), save(v, pid, [ITEM], 0), drawing(v, no="Z"),
+              new_rev(v, d["id"], "B"), v.put(f"/api/revs/{d['rev_id']}/current", json={}),
+              v.put(f"/api/revs/{d['rev_id']}/balloons", json={"balloons": [], "version": 0}),
+              v.post("/api/users", json={}), v.put("/api/users/1", json={})):
+        assert r.status_code == 403
+
+
+def test_editor_can_register_and_name_is_recorded(app, c):
+    v = account(app, c, "editor")
+    pid = part(v).json["id"]
+    assert save(v, pid, [ITEM], 0, author="다른사람").status_code == 200
+    h = c.get(f"/api/parts/{pid}").json["history"][0]
+    assert h["author"] == "홍길동"
+    assert v.get("/api/users").status_code == 403
+    assert v.post("/api/users", json={"login": "x"}).status_code == 403
+
+
+def test_role_change_and_stop_apply_immediately(app, c):
+    v = account(app, c, "editor")
+    u = next(u for u in c.get("/api/users").json if u["login"] == "user1")
+    assert "password" not in u
+    base = {"name": u["name"], "role": "viewer", "active": 1, "version": u["version"]}
+    assert c.put(f"/api/users/{u['id']}", json=base).status_code == 200
+    assert part(v).status_code == 403
+    assert c.put(f"/api/users/{u['id']}", json=base | {"active": 0, "version": u["version"] + 1}).status_code == 200
+    assert v.get("/api/parts").status_code == 401
+    assert v.post("/api/login", json={"login": "user1", "password": "second-pass-1"}).status_code == 401
+
+
+def test_admin_resets_password(app, c):
+    v = account(app, c, "editor")
+    u = next(u for u in c.get("/api/users").json if u["login"] == "user1")
+    assert c.put(f"/api/users/{u['id']}", json=u | {"password": "reset-pass-1"}).status_code == 200
+    assert v.get("/api/parts").status_code == 401
+    assert v.post("/api/login", json={"login": "USER1", "password": "reset-pass-1"}).status_code == 200
+    assert v.get("/api/state").json["user"]["must_change"] == 1
+
+
+def test_last_admin_is_protected(c):
+    u = c.get("/api/users").json[0]
+    assert c.put(f"/api/users/{u['id']}", json=u | {"role": "viewer"}).status_code == 400
+    assert c.put(f"/api/users/{u['id']}", json=u | {"active": 0}).status_code == 400
+
+
+@pytest.mark.parametrize("bad", [{"login": ""}, {"login": "ADMIN"}, {"name": ""}, {"role": "root"}, {"password": "short"}])
+def test_bad_account(c, bad):
+    assert c.post("/api/users", json={"login": "u", "name": "n", "role": "viewer", "password": "first-pass-1"} | bad).status_code == 400
+
+
+def test_password_change_needs_old_one(c):
+    assert c.put("/api/me/password", json={"old": "wrong", "new": "second-pass-1"}).status_code == 400
+    assert c.put("/api/me/password", json={"old": "test-pass-1", "new": "second-pass-1"}).status_code == 200
+    assert c.get("/api/parts").status_code == 200
+
+
+def test_cross_site_rejected(c):
+    r = c.post("/api/parts", json={"part_no": "X", "name": "Y"}, headers={"Origin": "http://evil.example"})
+    assert r.status_code == 403
+
+
+def test_setup_only_once(app):
+    c = app.test_client()
+    assert c.post("/api/setup", json=ADMIN | {"password": "short"}).status_code == 400
+    assert c.post("/api/setup", json=ADMIN).status_code == 200
+    assert c.post("/api/setup", json=ADMIN | {"login": "other"}).status_code == 403
+
+
+def test_login_and_lockout(app, c):
+    v = app.test_client()
+    assert v.post("/api/login", json=ADMIN).status_code == 200
+    for _ in range(5): assert v.post("/api/login", json=ADMIN | {"password": "no"}).status_code == 401
+    assert v.post("/api/login", json=ADMIN).status_code == 429
+
+
+def test_spec_change_is_recorded(c):
+    pid = part(c).json["id"]
+    v = save(c, pid, [ITEM], 0).json["version"]
+    assert save(c, pid, [ITEM | {"upper": "532.7", "spec": "497.9~532.7"}], v, reason="").status_code == 400
+    assert save(c, pid, [ITEM | {"upper": "532.7", "spec": "497.9~532.7"}], v, reason="F1 +3", std_rev="01").status_code == 200
+    p = c.get(f"/api/parts/{pid}").json
+    assert p["std_rev"] == "01"
+    assert "529.7 → 532.7" in p["history"][0]["change"]
+
+
+def test_concurrent_save_conflict(c):
+    pid = part(c).json["id"]
+    assert save(c, pid, [ITEM], 0).status_code == 200
+    assert save(c, pid, [], 0).status_code == 409
+    assert len(c.get(f"/api/parts/{pid}").json["items"]) == 1
+
+
+@pytest.mark.parametrize("items", [
+    [ITEM, ITEM], [ITEM | {"no": 0}], [ITEM | {"no": "x"}], [ITEM | {"name": ""}],
+    [ITEM | {"lower": "9", "upper": "1"}], [ITEM | {"lower": "nan"}], [ITEM | {"lower": "약 3"}], [ITEM | {"upper": "532.7"}]])
+def test_bad_items(c, items):
+    pid = part(c).json["id"]
+    assert save(c, pid, items, 0).status_code == 400
+
+
+def test_balloons_and_new_revision(c):
+    d = drawing(c).json
+    pid = part(c, drawing_id=d["id"]).json["id"]
+    save(c, pid, [ITEM], 0)
+    b = [{"no": 1, "page": 1, "x": .25, "y": .5}]
+    assert c.put(f"/api/revs/{d['rev_id']}/balloons", json={"balloons": b, "version": 0}).status_code == 200
+    p = c.get(f"/api/parts/{pid}").json
+    assert p["spec_checked"] and p["drawing"]["revs"][0]["balloons"] == b
+
+    assert new_rev(c, d["id"], "B", copy="1", current="1").status_code == 200
+    p = c.get(f"/api/parts/{pid}").json
+    cur, old = p["drawing"]["revs"]
+    assert (cur["rev"], cur["is_current"], old["is_current"]) == ("B", 1, 0)
+    assert cur["balloons"] == b and not cur["balloons_ok"]
+    assert not p["spec_checked"]
+    save(c, pid, [ITEM], p["version"], reason="")
+    p = c.get(f"/api/parts/{pid}").json
+    assert p["spec_checked"] and "변경 없음" in p["history"][0]["change"]
+
+
+def test_old_revision_can_be_added_without_becoming_current(c):
+    d = drawing(c, rev="B").json
+    assert new_rev(c, d["id"], "A").status_code == 200
+    assert new_rev(c, d["id"], "A").status_code == 400
+    revs = c.get("/api/drawings").json[0]["revs"]
+    assert [r["rev"] for r in revs if r["is_current"]] == ["B"]
+
+
+@pytest.mark.parametrize("b", [
+    [{"no": 1, "page": 2, "x": .1, "y": .1}], [{"no": 1, "page": 1, "x": 2, "y": .1}],
+    [{"no": 1, "page": 1, "x": .1, "y": .1}] * 2])
+def test_bad_balloons(c, b):
+    d = drawing(c).json
+    assert c.put(f"/api/revs/{d['rev_id']}/balloons", json={"balloons": b, "version": 0}).status_code == 400
+
+
+@pytest.mark.parametrize("data,name", [(b"broken", "a.pdf"), (b"broken", "a.png"), (b"x", "a.dwg"), (b"", "a.pdf")])
+def test_bad_file_leaves_nothing(c, share, data, name):
+    r = drawing(c, file=io.BytesIO(data), name=name)
+    assert r.status_code == 400 and r.json["error"]
+    assert c.get("/api/drawings").json == []
+    assert list((share / "drawings").iterdir()) == []
+
+
+def test_pdf_pages_and_original(c):
+    b = io.BytesIO(); a = Image.new("RGB", (400, 300), "white")
+    a.save(b, "PDF", save_all=True, append_images=[a]); raw = b.getvalue()
+    r = drawing(c, file=io.BytesIO(raw), name="도면.pdf").json
+    rev = c.get("/api/drawings").json[0]["revs"][0]
+    assert rev["pages"] == 2
+    assert c.get(f"/pages/{rev['folder']}/2.png").data[:4] == b"\x89PNG"
+    assert c.get(f"/pages/{rev['folder']}/3.png").status_code == 404
+    assert c.get("/pages/../1.png").status_code == 404
+    assert c.get(f"/files/{r['rev_id']}").data == raw
+
+
+def test_same_drawing_variants(c):
+    d = drawing(c).json["id"]
+    a = part(c, drawing_id=d).json["id"]; part(c, car_model="CK", drawing_id=d)
+    assert [v["car_model"] for v in c.get(f"/api/parts/{a}").json["variants"]] == ["CK", "QL"]
+
+
+# ── 네트워크 폴더 공유 ──
+@pytest.fixture
+def pc2(tmp_path, share, c):
+    v = create_app(tmp_path / "pc2", share).test_client()
+    assert v.post("/api/login", json=ADMIN).status_code == 200
+    return v
+
+
+def test_other_pc_sees_change_and_drawing(c, pc2):
+    before = pc2.get("/api/state").json["version"]
+    d = drawing(c).json
+    pid = part(c, drawing_id=d["id"]).json["id"]
+    p = pc2.get(f"/api/parts/{pid}").json
+    assert p["name"] == "압축 스프링"
+    assert pc2.get(f"/pages/{p['drawing']['revs'][0]['folder']}/1.png").status_code == 200
+    assert pc2.get("/api/state").json["version"] > before
+
+
+def test_simultaneous_saves_from_many_pcs_all_survive(tmp_path, share, c):
+    errors = []
+
+    def work(n):
+        try:
+            v = create_app(tmp_path / f"w{n}", share).test_client()
+            assert v.post("/api/login", json=ADMIN).status_code == 200
+            for i in range(4):
+                r = part(v, part_no=f"P{n}-{i}")
+                assert r.status_code == 200, r.json
+        except BaseException as e:
+            errors.append(e)
+    ts = [threading.Thread(target=work, args=(n,)) for n in range(6)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    assert errors == []
+    got = c.get("/api/parts").json
+    assert len(got) == 24 and len({p["id"] for p in got}) == 24
+
+
+def test_two_pcs_upload_drawings_together(c, pc2):
+    out = []
+    ts = [threading.Thread(target=lambda v=v, n=n: out.append(drawing(v, no=n).status_code)) for v, n in ((c, "D-1"), (pc2, "D-2"))]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    ds = c.get("/api/drawings").json
+    assert out == [200, 200] and len({d["revs"][0]["folder"] for d in ds}) == 2
+
+
+def test_same_record_edited_on_two_pcs(c, pc2):
+    d = drawing(c).json
+    pid = part(c, drawing_id=d["id"]).json["id"]
+    meta = {"part_no": "12345-67890", "name": "이름1", "car_model": "QL", "drawing_id": d["id"], "version": 0}
+    b = [{"no": 1, "page": 1, "x": .1, "y": .1}]
+    assert c.put(f"/api/parts/{pid}", json=meta).status_code == 200
+    assert pc2.put(f"/api/parts/{pid}", json=meta | {"name": "이름2"}).status_code == 409
+    assert c.put(f"/api/revs/{d['rev_id']}/balloons", json={"balloons": b, "version": 0}).status_code == 200
+    assert pc2.put(f"/api/revs/{d['rev_id']}/balloons", json={"balloons": [], "version": 0}).status_code == 409
+
+
+def test_unfinished_version_is_ignored(c, share, pc2):
+    part(c)
+    n = max(int(f.stem[1:]) for f in (share / "versions").glob("v*.json"))
+    (share / "versions" / f"v{n + 1:08d}.json").write_text("{")   # 저장 도중 꺼진 PC
+    assert len(pc2.get("/api/parts").json) == 1
+    assert part(pc2, part_no="X").status_code == 200
+    assert len(c.get("/api/parts").json) == 2
+
+
+def test_disconnected_folder_shows_error_not_old_data(c, share):
+    part(c)
+    share.rename(share.with_name("gone"))
+    r = c.get("/api/parts")
+    assert r.status_code == 503 and "네트워크 폴더" in r.json["error"]
+    assert c.get("/api/state").json["connected"] is False
+    share.with_name("gone").rename(share)
+    assert len(c.get("/api/parts").json) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows는 chmod로 폴더 쓰기를 막을 수 없음")
+def test_reader_without_write_permission(c, share, tmp_path):
+    part(c)
+    dirs = [share, *(p for p in share.rglob("*") if p.is_dir())]
+    [p.chmod(0o555) for p in dirs]
+    try:
+        v = create_app(tmp_path / "reader", share).test_client()
+        assert len(v.get("/api/parts").json) == 1
+        v.post("/api/login", json=ADMIN)
+        r = part(v, part_no="X")
+        assert r.status_code == 403 and "쓰기 권한" in r.json["error"]
+    finally:
+        [p.chmod(0o755) for p in dirs]
+
+
+def test_connect_flow(tmp_path):
+    folder = tmp_path / "net"; folder.mkdir(); (folder / "남의파일.txt").write_text("x")
+    v = create_app(tmp_path / "a").test_client()
+    assert v.get("/api/state").json["connected"] is False
+    assert v.get("/api/parts").status_code == 503
+    assert v.post("/api/connect", json={"path": str(folder)}).json == {"need_create": True}
+    assert not (folder / "검사기준서_데이터").exists()
+    assert v.post("/api/connect", json={"path": str(folder), "create": True}).json["ok"]
+    assert (folder / "남의파일.txt").read_text() == "x"
+    w = create_app(tmp_path / "b").test_client()
+    assert w.post("/api/connect", json={"path": f'"{folder}"'}).json["ok"]
+    assert w.get("/api/parts").status_code == 401 and w.get("/api/state").json["needs_setup"]
+    assert create_app(tmp_path / "b").test_client().get("/api/state").json["connected"]
+
+
+@pytest.mark.parametrize("path", ["", "relative/dir", "/없는/폴더"])
+def test_connect_rejects_bad_path(tmp_path, path):
+    v = create_app(tmp_path / "a").test_client()
+    assert v.post("/api/connect", json={"path": path}).status_code == 400
+
+
+def test_connect_rejects_sync_folder(tmp_path):
+    f = tmp_path / "OneDrive - 회사"; f.mkdir()
+    v = create_app(tmp_path / "a").test_client()
+    r = v.post("/api/connect", json={"path": str(f), "create": True})
+    assert r.status_code == 400 and "동기화" in r.json["error"]
+
+
+def test_admin_reset_ends_old_sessions(c, share, tmp_path):
+    part(c)
+    Store(share, tmp_path / "admin").reset_admin()
+    assert c.get("/api/parts").status_code == 401
+    assert c.get("/api/state").json["needs_setup"]
+    assert c.post("/api/setup", json=ADMIN).status_code == 200
+    assert len(c.get("/api/parts").json) == 1
+
+
+def test_old_versions_are_pruned_but_daily_backup_kept(c, share, monkeypatch):
+    monkeypatch.setattr("db.KEEP", 5)
+    for i in range(9): part(c, part_no=f"N{i}")
+    assert len(list((share / "versions").glob("v*.json"))) == 5
+    assert len(list((share / "versions").glob("*.db"))) == 5
+    assert len(list((share / "backup").glob("*.db"))) == 1
+    assert len(c.get("/api/parts").json) == 9
+
+
+# ── 넘버링 도면 ──
+def number(c, rid, balloons, version, reason=""):
+    return c.put(f"/api/revs/{rid}/balloons", json={"balloons": balloons, "version": version, "reason": reason})
+
+
+B1, B2 = {"no": 1, "page": 1, "x": .25, "y": .5}, {"no": 2, "page": 1, "x": .5, "y": .5}
+
+
+def test_numbered_drawing_has_own_revisions(c):
+    rid = drawing(c).json["rev_id"]
+    rev = lambda: c.get("/api/drawings").json[0]["revs"][0]
+    assert rev()["numberings"] == []
+    assert number(c, rid, [B1], 0).status_code == 200
+    assert number(c, rid, [B1 | {"x": .3}, B2], 1).status_code == 400            # 사유 없음
+    assert number(c, rid, [B1 | {"x": .3}, B2], 1, "치수 추가").status_code == 200
+    assert number(c, rid, [B1 | {"x": .3}, B2], 2, "그대로").status_code == 400   # 바뀐 것 없음
+    new, old = rev()["numberings"]
+    assert (new["num"], new["count"], new["reason"], new["author"]) == (1, 2, "치수 추가", "관리자")
+    assert "추가: 2번" in new["change"] and "이동: 1번" in new["change"]
+    assert (old["num"], old["count"]) == (0, 1)
+    assert c.get(f"/api/numbered/{rid}/0").json["balloons"] == [B1]
+    assert len(c.get(f"/api/numbered/{rid}/1").json["balloons"]) == 2
+    assert c.get(f"/api/numbered/{rid}/9").status_code == 404
+
+
+def test_renumbering_and_removal_are_described(c):
+    rid = drawing(c).json["rev_id"]
+    number(c, rid, [B1, B2], 0)
+    assert number(c, rid, [B1], 1, "불필요").status_code == 200
+    assert c.get("/api/drawings").json[0]["revs"][0]["numberings"][0]["change"] == "삭제: 2번"
+
+
+def test_copied_numbers_are_not_issued_until_confirmed(c):
+    d = drawing(c).json
+    number(c, d["rev_id"], [B1], 0)
+    r = new_rev(c, d["id"], "B", copy="1", current="1").json["rev_id"]
+    assert c.get("/api/drawings").json[0]["revs"][0]["numberings"] == []
+    assert c.get(f"/numbered/{r}/0.pdf").status_code == 404
+    assert number(c, r, [B1], 0).status_code == 200      # 위치 그대로 확인
+    assert c.get("/api/drawings").json[0]["revs"][0]["numberings"][0]["num"] == 0
+
+
+def test_numbered_pdf_for_viewer_and_original_untouched(app, c):
+    import pypdfium2 as pdfium
+    b = io.BytesIO(); a = Image.new("RGB", (800, 600), "white")
+    a.save(b, "PDF", save_all=True, append_images=[a]); raw = b.getvalue()
+    d = drawing(c, no="도면-1", file=io.BytesIO(raw), name="a.pdf").json
+    number(c, d["rev_id"], [B1, B2 | {"page": 2}], 0)
+    v = account(app, c, "viewer")
+    r = v.get(f"/numbered/{d['rev_id']}/0.pdf")
+    assert r.status_code == 200 and r.data[:4] == b"%PDF"
+    pdf = pdfium.PdfDocument(r.data)
+    assert len(pdf) == 2
+    im = pdf[0].render(scale=1).to_pil().convert("RGB")
+    x, y = int(im.width * .25), int(im.height * .5)
+    near = im.crop((x - 25, y - 25, x + 25, y + 25))
+    assert any(p[0] > 150 and p[1] < 90 for p in near.get_flattened_data())   # 1번 자리에 빨간 표시
+    far = im.crop((int(im.width * .5) - 25, y - 25, int(im.width * .5) + 25, y + 25))
+    assert not any(p[0] > 150 and p[1] < 90 for p in far.get_flattened_data())   # 2번은 다음 쪽
+    assert c.get(f"/files/{d['rev_id']}").data == raw
+    assert v.get(f"/files/{d['rev_id']}").status_code == 403
+
+
+def test_viewer_does_not_get_original_filename(app, c):
+    drawing(c, name="비밀.png")
+    v = account(app, c, "viewer")
+    assert "비밀" not in v.get("/api/drawings").get_data(as_text=True)
+
+
+# ── 도면의 적용 품번·차종 ──
+def drawing_for(c, parts, no="D-9"):
+    import json
+    return c.post("/api/drawings", data={"drawing_no": no, "rev": "A", "file": (img(), "a.png"), "parts": json.dumps(parts)})
+
+
+def test_drawing_registers_parts_per_car(c):
+    r = drawing_for(c, [{"part_no": "P-1", "name": "스프링", "car_model": "QL, CK,QL"}, {"part_no": "P-2", "name": "스프링", "car_model": ""}])
+    assert r.status_code == 200, r.json
+    d = c.get("/api/drawings").json[0]
+    assert d["title"] == "스프링"
+    assert [(p["part_no"], p["car_model"]) for p in d["parts"]] == [("P-2", ""), ("P-1", "CK"), ("P-1", "QL")]
+    assert number(c, r.json["rev_id"], [B1], 0).status_code == 200
+    n = c.get(f"/api/numbered/{r.json['rev_id']}/0").json
+    assert {p["car_model"] for p in n["parts"]} == {"", "CK", "QL"}
+
+
+def test_drawing_links_existing_part_without_drawing(c):
+    pid = part(c, part_no="P-1").json["id"]
+    assert drawing_for(c, [{"part_no": "P-1", "name": "압축 스프링", "car_model": "QL"}]).status_code == 200
+    assert c.get(f"/api/parts/{pid}").json["drawing"]["drawing_no"] == "D-9"
+    assert len(c.get("/api/parts").json) == 1
+
+
+@pytest.mark.parametrize("parts", [
+    [{"part_no": "", "name": "스프링", "car_model": "QL"}], [{"part_no": "P-1", "name": "", "car_model": "QL"}],
+    [{"part_no": "USED", "name": "x", "car_model": "QL"}], "깨진 값", [1]])
+def test_bad_parts_leave_no_drawing(c, share, parts):
+    first = drawing(c, no="FIRST").json["id"]
+    part(c, part_no="USED", drawing_id=first)
+    before = len(list((share / "drawings").iterdir()))
+    assert drawing_for(c, parts).status_code == 400
+    assert [d["drawing_no"] for d in c.get("/api/drawings").json] == ["FIRST"]
+    assert len(list((share / "drawings").iterdir())) == before

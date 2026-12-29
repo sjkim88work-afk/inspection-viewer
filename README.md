@@ -3,5 +3,6 @@
 품번·품명·차종으로 검사기준서를 찾아 번호가 붙은 도면과 규격표를 보여주는 파이썬 데스크톱 프로그램입니다. 서버 없이 네트워크 폴더에 데이터를 두고 여러 명이 함께 씁니다.
 
 - 사용법: [사용법.md](사용법.md)
-- Windows 실행파일: PR을 올리거나 `main`에 합치면 자동으로 만들어집니다. **Actions → 해당 실행 → Artifacts → InspectionViewer-windows**에서 받습니다. 5일 뒤 삭제되며, 다시 실행하면 새로 만들어집니다.
+- Windows 실행파일: [릴리스](https://github.com/sjkim88work-afk/inspection-viewer/releases/latest)에서 받습니다. `v1.0.1`처럼 새 버전 태그를 올리면 자동으로 만들어져 등록됩니다.
+- 시험용 실행파일: PR마다 만들어지며 **Actions → 해당 실행 → Artifacts**에서 5일 동안 받을 수 있습니다.
 - 실제 도면, 기준서 데이터, `연결폴더.txt`는 저장소에 올리지 마세요.

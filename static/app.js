@@ -1,0 +1,337 @@
+"use strict";
+const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const main = $("#main"), dlg = $("#dlg");
+let me = {}, query = "", showAll = false, zoom = 100, dirty = false, seq = 0;
+
+async function api(url, method = "GET", data) {
+  const o = { method };
+  if (data instanceof FormData) o.body = data;
+  else if (data) { o.body = JSON.stringify(data); o.headers = { "Content-Type": "application/json" }; }
+  let r;
+  try { r = await fetch(url, { ...o, signal: AbortSignal.timeout(method === "GET" ? 25000 : 120000) }); } catch { throw Error("응답이 없습니다. 네트워크 폴더에 연결되는지 확인하세요."); }
+  const j = await r.json().catch(() => ({ error: "응답을 읽지 못했습니다." }));
+  if (j.error) { if (j.status === 401 && url !== "/api/login") setTimeout(start); throw Error(j.error); }
+  return j;
+}
+function toast(t) { const e = $("#toast"); e.textContent = t; e.classList.add("show"); clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove("show"), 2600); }
+const opt = (list, v) => list.map(x => { const [k, t] = Array.isArray(x) ? x : [x, x]; return `<option value="${esc(k)}" ${String(k) === String(v ?? "") ? "selected" : ""}>${esc(t)}</option>`; }).join("");
+const inp = (l, n, v = "", a = "") => `<label>${l}<input name="${n}" value="${esc(v)}" ${a}></label>`;
+
+// 저장 실패 시 입력값을 유지한 채 창 안에 이유를 보여준다
+function form(title, html, save, { wide, submit = "저장" } = {}) {
+  dlg.className = wide ? "wide" : "";
+  dlg.innerHTML = `<form><h2>${esc(title)}</h2>${html}<p class="err" role="alert"></p><div class="acts"><button class="main">${submit}</button><button type="button" data-x>취소</button></div></form>`;
+  const f = $("form", dlg);
+  $("[data-x]", f).onclick = () => dlg.close();
+  f.onsubmit = async e => {
+    e.preventDefault(); const b = $("button.main", f); b.disabled = true; $(".err", f).textContent = "";
+    try { await save(f); dlg.close(); } catch (x) { $(".err", f).textContent = x.message; } finally { b.disabled = false; }
+  };
+  dlg.showModal(); return f;
+}
+const vals = f => Object.fromEntries(new FormData(f));
+
+const ROLE = { viewer: "보기", editor: "등록·개정", admin: "관리자" };
+function paintTop() {
+  const u = me.user, ready = !!u && !u.must_change;
+  me.edit = ready && u.role !== "viewer"; me.boss = ready && u.role === "admin";
+  $("nav").hidden = !ready; $("[data-nav=users]").hidden = !me.boss;
+  $("#who").innerHTML = u ? `${esc(u.name)} <small>${ROLE[u.role]}</small>` : "";
+  $("#logout").hidden = !u; $("#mypw").hidden = !me.edit; $("#demo").hidden = !me.demo;
+}
+$("#logout").onclick = async () => { if (!leave()) return; try { await api("/api/logout", "POST"); await start(); } catch (e) { toast(e.message); } };
+const pwInputs = first => `<label>${first ? "비밀번호" : "새 비밀번호"} (8자 이상)<input type="password" name="new" required minlength="8" autocomplete="new-password"></label><label>한 번 더<input type="password" name="again" required autocomplete="new-password"></label>`;
+const same = v => { if (v.new !== v.again) throw Error("두 비밀번호가 다릅니다."); };
+$("#mypw").onclick = () => form("비밀번호 변경", `<label>지금 비밀번호<input type="password" name="old" required autocomplete="current-password"></label>${pwInputs()}`,
+  async f => { const v = vals(f); same(v); await api("/api/me/password", "PUT", { old: v.old, new: v.new }); toast("비밀번호를 바꿨습니다"); });
+
+// 로그인 전 화면 하나를 그린다
+function gate(title, text, html, submit, go, extra = "") {
+  main.innerHTML = `<div class="page"><div class="card gate"><h1>${title}</h1><p class="sub">${text}</p><form>${html}<p class="err" role="alert"></p><button class="main">${submit}</button></form>${extra}</div></div>`;
+  const f = $("form", main); $("input", f).focus();
+  f.onsubmit = async e => { e.preventDefault(); const b = $("button.main", f); b.disabled = true; $(".err", f).textContent = "";
+    try { await go(vals(f)); } catch (x) { $(".err", f).textContent = x.message; } finally { b.disabled = false; } };
+}
+function connectGate() {
+  gate("데이터 폴더 연결", "검사기준서를 함께 볼 네트워크 폴더의 경로를 입력하세요.",
+    `<label>폴더 경로<input name="path" required value="${esc(me.path)}" placeholder="${navigator.platform.startsWith("Mac") ? "/Volumes/공유폴더/검사기준서" : "\\\\서버\\공유폴더\\검사기준서"}"></label><div><button type="button" id="pick">폴더 찾아보기</button></div>`, "연결", async v => {
+      let r = await api("/api/connect", "POST", v);
+      if (r.need_create) {
+        if (!confirm("이 폴더에는 검사기준서 데이터가 없습니다. '검사기준서_데이터' 폴더를 새로 만들까요?\n\n이미 다른 사람이 쓰고 있다면 취소하고 경로를 확인하세요.")) return;
+        r = await api("/api/connect", "POST", { ...v, create: true });
+      }
+      await start(); }, me.path ? `<p class="warn" style="margin:16px 0 0">연결하지 못했습니다: ${esc(me.path)}</p>` : "");
+  $("#pick").onclick = async () => { const r = await api("/native/folder", "POST", {}).catch(e => toast(e.message)); if (r?.path) $("[name=path]").value = r.path; };
+}
+function showGate() {
+  dirty = false; if (dlg.open) dlg.close();
+  const other = !me.demo ? `<p class="sub" style="margin:18px 0 0">데이터 폴더: ${esc(me.path)}<br><button class="link" id="other">다른 폴더에 연결</button></p>` : "";
+  if (!me.connected) return connectGate();
+  if (me.needs_setup) gate("관리자 계정 만들기", "처음 사용하는 데이터입니다. 관리자가 다른 사람의 계정을 만들고 권한을 정합니다.",
+    `${inp("아이디", "login", "", 'required autocomplete="username"')}${inp("이름", "name", "", "required")}${pwInputs(true)}`, "만들기",
+    async v => { same(v); await api("/api/setup", "POST", { login: v.login, name: v.name, password: v.new }); await start(); }, other);
+  else if (!me.user) gate("로그인", "계정이 없으면 관리자에게 요청하세요.",
+    `${inp("아이디", "login", "", 'required autocomplete="username"')}<label>비밀번호<input type="password" name="password" required autocomplete="current-password"></label>`, "로그인",
+    async v => { await api("/api/login", "POST", v); await start(); }, other);
+  else gate("비밀번호 바꾸기", "관리자가 정해 준 비밀번호를 본인만 아는 것으로 바꾸세요.",
+    `<label>받은 비밀번호<input type="password" name="old" required autocomplete="current-password"></label>${pwInputs()}`, "바꾸고 시작",
+    async v => { same(v); await api("/api/me/password", "PUT", { old: v.old, new: v.new }); await start(); });
+  if ($("#other")) $("#other").onclick = connectGate;
+}
+
+function leave() { if (dirty && !confirm("저장하지 않은 번호 위치가 있습니다. 저장하지 않고 나갈까요?")) return false; dirty = false; return true; }
+let here = location.hash;
+addEventListener("hashchange", () => { if (location.hash === here) return; if (!leave()) { location.hash = here; return; } here = location.hash; route(); });
+async function start() { me = await api("/api/state"); paintTop(); $("#lost").hidden = true; await route(); }
+// 다른 PC에서 저장한 내용을 반영한다. 입력 중인 화면은 건드리지 않는다
+async function poll() {
+  try {
+    if (!me.connected) return;
+    const s = await api("/api/state");
+    $("#lost").hidden = s.connected;
+    if (!s.connected) return;
+    if (JSON.stringify(s.user) !== JSON.stringify(me.user)) { if (!dirty && !dlg.open) await start(); return; }
+    if (s.version === me.version || !me.user || dlg.open || location.hash.startsWith("#/balloons")) return;
+    me.version = s.version;
+    const f = $("#df"), q = f?.value, car = $("#dc")?.value, box = $(".page"), top = box?.scrollTop;
+    if ($(".split")) { await list(); const id = +location.hash.split("/")[2]; if (id && !dlg.open) { const p = await api(`/api/parts/${id}`); if (JSON.stringify(p) !== painted && +location.hash.split("/")[2] === id) { paintPart(p); toast("다른 사람이 수정한 내용을 반영했습니다"); } } }
+    else { await route(); if (f) { const n = $("#df"); n.value = q; $("#dc").value = car; if ($("#dc").selectedIndex < 0) $("#dc").value = ""; n.oninput(); } if ($(".page")) $(".page").scrollTop = top; }
+  } catch { $("#lost").hidden = false; }
+}
+setInterval(poll, 20000); document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+let painted = "";
+async function route() {
+  if (!me.connected || !me.user || me.user.must_change) return showGate();
+  const [, page = "", id] = location.hash.split("/"), my = ++seq;
+  const nav = ["drawings", "balloons", "numbered"].includes(page) ? "drawings" : page === "users" ? page : "view";
+  $$("[data-nav]").forEach(a => a.classList.toggle("on", a.dataset.nav === nav));
+  try {
+    if (page === "drawings") await drawingsPage(my); else if (page === "numbered") await numberedPage(+id, +location.hash.split("/")[3], my); else if (page === "users") await usersPage(my);
+    else if (page === "balloons") await balloonPage(+id, my); else await viewPage(+id || 0, my);
+  } catch (e) { if (my === seq) main.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+}
+
+const norm = v => String(v ?? "").normalize("NFC").toLowerCase().replace(/[-\s._]/g, "");
+// 품번·품명이 같으면 차종을 한 줄에 모아 보여준다
+function applied(parts, link) {
+  const m = new Map(); parts.forEach(p => { const k = p.part_no + "\n" + p.name; m.set(k, [...(m.get(k) || []), p]); });
+  return `<table class="apply"><thead><tr><th>품번</th><th>품명</th><th>적용 차종</th></tr></thead><tbody>${[...m.values()].map(g => `<tr><td><b>${esc(g[0].part_no)}</b></td><td>${esc(g[0].name)}</td><td>${g.map(p => link ? `<a class="car" href="#/part/${p.id}">${esc(p.car_model || "공용/미지정")}</a>` : `<span class="car">${esc(p.car_model || "공용/미지정")}</span>`).join("")}</td></tr>`).join("") || `<tr><td colspan="3" class="miss">적용 품번이 없습니다. '적용 품번 추가'로 등록하세요.</td></tr>`}</tbody></table>`;
+}
+const two = n => String(n).padStart(2, "0");
+
+// ── 기준서 찾기 ──
+async function viewPage(id, my) {
+  if (!$(".split")) {
+    main.innerHTML = `<div class="split"><aside class="side"><div class="find">
+      <input type="search" aria-label="검색" placeholder="품번, 품명, 차종 검색" value="${esc(query)}">
+      <label class="check"><input type="checkbox" ${showAll ? "checked" : ""}>폐지된 기준서도 보기</label>
+      <button id="add">새 기준서</button></div><div class="list"></div></aside><section class="doc"></section></div>`;
+    const s = $("input[type=search]"); let t;
+    s.oninput = () => { query = s.value; clearTimeout(t); t = setTimeout(list, 150); };
+    $(".find input[type=checkbox]").onchange = e => { showAll = e.target.checked; list(); };
+    $("#add").onclick = () => editPart(); if (innerWidth > 800) s.focus();
+  }
+  $("#add").hidden = !me.edit;
+  await list();
+  if (my !== seq) return;
+  if (!id) { $(".doc").innerHTML = `<p class="empty">왼쪽에서 검사기준서를 선택하세요.</p>`; return; }
+  const p = await api(`/api/parts/${id}`);
+  if (my === seq) paintPart(p);
+}
+let lseq = 0;
+async function list() {
+  const my = ++lseq, box = $(".list");
+  try {
+    const r = await api(`/api/parts?q=${encodeURIComponent(query)}${showAll ? "&all=1" : ""}`);
+    if (my !== lseq || !box.isConnected) return;
+    const cur = location.hash.split("/")[2];
+    box.innerHTML = r.map(p => `<a href="#/part/${p.id}" class="${String(p.id) === cur ? "on" : ""}"><b><span>${esc(p.name)}</span><span>${esc(p.car_model)}</span></b>
+      ${esc(p.part_no)}<br><small>도면 Rev ${esc(p.rev || "-")}${p.status !== "사용" ? " · " + esc(p.status) : ""}</small></a>`).join("")
+      || `<p class="empty">${query ? "검색 결과가 없습니다." : "등록된 검사기준서가 없습니다."}</p>`;
+  } catch (e) { if (my === lseq) box.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+}
+const sheets = (rev, bals) => Array.from({ length: rev.pages }, (_, i) => `<div class="pg" data-page="${i + 1}"><img src="/pages/${rev.folder}/${i + 1}.png" alt="도면 ${i + 1}쪽" draggable="false">${bals.filter(b => b.page === i + 1).map(bal).join("")}</div>`).join("");
+const bal = b => `<button class="bal" data-no="${b.no}" style="left:${b.x * 100}%;top:${b.y * 100}%" aria-label="${b.no}번 치수">${b.no}</button>`;
+const zoomTools = `<button data-z="-1" aria-label="축소">−</button><button data-z="0">화면 맞춤</button><button data-z="1" aria-label="확대">＋</button>`;
+function setupZoom(root) {
+  const st = $(".stage", root), sh = $(".sheets", st);
+  const set = (z, cx = st.clientWidth / 2, cy = st.clientHeight / 2) => {
+    const old = zoom, fx = (st.scrollLeft + cx), fy = (st.scrollTop + cy); zoom = Math.min(600, Math.max(30, z)); sh.style.width = zoom + "%";
+    const k = zoom / old; st.scrollLeft = fx * k - cx; st.scrollTop = fy * k - cy; };
+  sh.style.width = zoom + "%";
+  const img = $("img", sh);
+  // 첫 쪽이 한 화면에 다 들어오는 배율
+  const fit = () => { if (img.naturalWidth) set(Math.min(100, 100 * (st.clientHeight - 10) * img.naturalWidth / img.naturalHeight / st.clientWidth)); };
+  let fitted = true;
+  if (img.complete) fit(); else img.onload = fit;
+  new ResizeObserver(() => { if (fitted && st.isConnected && !matchMedia("print").matches) fit(); }).observe(st);
+  $$("[data-z]", root).forEach(b => b.onclick = () => { fitted = !+b.dataset.z; fitted ? fit() : set(zoom * (b.dataset.z > 0 ? 1.3 : 1 / 1.3)); });
+  st.addEventListener("wheel", e => { if (!e.ctrlKey && !e.metaKey) return; e.preventDefault(); fitted = false; const r = st.getBoundingClientRect(); set(zoom * Math.exp(-e.deltaY / 200), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+  if (!st.classList.contains("edit")) st.onpointerdown = e => {
+    if (e.pointerType !== "mouse" || e.button || e.target.closest(".bal")) return;
+    const x = e.clientX + st.scrollLeft, y = e.clientY + st.scrollTop; st.setPointerCapture(e.pointerId);
+    st.onpointermove = m => { st.scrollLeft = x - m.clientX; st.scrollTop = y - m.clientY; };
+    st.onpointerup = st.onpointercancel = () => st.onpointermove = null; };
+}
+const COLS = [["name", "항목"], ["kind", "구분"], ["spec", "규격"], ["lower", "하한"], ["upper", "상한"], ["method", "측정방법"], ["gauge", "측정기"], ["sample", "샘플수"], ["criteria", "판정기준"]];
+
+function paintPart(p, revId) {
+  painted = JSON.stringify(p);
+  const doc = $(".doc"), d = p.drawing, rev = d && (d.revs.find(r => r.id === revId) || d.revs[0]);
+  const on = new Set(rev ? rev.balloons.map(b => b.no) : []), have = new Set(p.items.map(i => i.no));
+  const extra = [...on].filter(n => !have.has(n)), warns = [];
+  if (p.status === "폐지") warns.push(["old", "폐지된 검사기준서입니다. 검사에 사용하지 마세요."]);
+  if (rev && !rev.is_current) warns.push(["old", `구버전 도면(Rev ${rev.rev})을 보고 있습니다. 현재 적용 도면은 Rev ${d.revs[0].rev}입니다. 아래 규격표는 구버전 당시의 값이 아니라 지금 값입니다.`]);
+  if (!p.spec_checked) warns.push(["", `규격표가 현재 도면(Rev ${d.revs[0].rev})을 기준으로 확인되지 않았습니다. 담당자가 '규격 수정'에서 확인하고 저장해야 합니다.`]);
+  if (rev && !rev.balloons_ok) warns.push(["", "도면 번호가 이전 리비전에서 복사된 상태입니다. 위치를 확인해야 합니다."]);
+  if (extra.length && p.items.length) warns.push(["", `도면에는 있지만 규격표에 없는 번호: ${extra.join(", ")}`]);
+  const used = COLS.filter(([k]) => ["name", "spec", "lower", "upper", "gauge"].includes(k) || p.items.some(i => i[k]));
+  doc.innerHTML = `
+  <div class="card"><div class="head"><h1>${esc(p.name)} <span class="sub">${esc(p.car_model)}</span></h1><div class="acts">
+    ${me.edit ? `<button id="ep">기본정보 수정</button><button id="ei">규격 수정</button>` : ""}<button id="pr" class="main">인쇄</button></div></div>
+   <dl class="meta"><div><dt>품번</dt><dd>${esc(p.part_no)}</dd></div><div><dt>도면번호</dt><dd>${esc(d?.drawing_no || "-")}</dd></div>
+    <div><dt>도면 리비전</dt><dd>${rev ? `${esc(rev.rev)}${rev.is_current ? "" : " (구버전)"} ${esc(rev.rev_date)}` : "-"}</dd></div><div><dt>넘버링 도면</dt><dd>${rev?.numberings.length ? `${esc(rev.rev)}-${two(rev.numberings[0].num)}` : "-"}</dd></div><div><dt>기준서 개정</dt><dd>${esc(p.std_rev || "-")}</dd></div>
+    <div><dt>안전특성</dt><dd>${esc(p.safety)}</dd></div>
+    <div><dt>작성 / 승인</dt><dd>${esc(p.author || "-")} / ${esc(p.approver || "-")}</dd></div>${p.note ? `<div><dt>비고</dt><dd>${esc(p.note)}</dd></div>` : ""}</dl>
+   ${p.variants.length > 1 ? `<div class="cars"><span class="sub">같은 도면을 쓰는 차종</span>${p.variants.map(v => `<a href="#/part/${v.id}" class="${v.id === p.id ? "on" : ""}">${esc(v.car_model || v.part_no)}</a>`).join("")}</div>` : ""}</div>
+  ${warns.map(([c, t]) => `<div class="warn ${c}">${esc(t)}</div>`).join("")}
+  <div class="card">${rev ? `<div class="tools"><select aria-label="도면 리비전">${d.revs.map(r => `<option value="${r.id}" ${r === rev ? "selected" : ""}>Rev ${esc(r.rev)}${r.is_current ? " (현재)" : " (구버전)"}</option>`).join("")}</select>
+     ${zoomTools}<span class="gap"></span>${me.edit ? `<button id="eb">번호 넣기</button>` : ""}${rev.numberings.length ? `<a href="/numbered/${rev.id}/${rev.numberings[0].num}.pdf">넘버링 도면 PDF</a>` : ""}</div>
+     <div class="stage"><div class="sheets">${sheets(rev, rev.balloons)}</div></div>` : `<p class="empty">연결된 도면이 없습니다.${me.edit ? " '기본정보 수정'에서 도면을 선택하세요." : ""}</p>`}</div>
+  <div class="card"><div class="tw"><table class="spec"><thead><tr><th>No</th>${used.map(c => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>
+   ${p.items.map(i => `<tr data-no="${i.no}" tabindex="0"><td><span class="no">${i.no}</span>${rev && !on.has(i.no) ? `<br><span class="miss">도면에 번호 없음</span>` : ""}</td>${used.map(([k]) => `<td class="${k === "lower" || k === "upper" ? "n" : ""}">${esc(i[k])}</td>`).join("")}</tr>`).join("")
+    || `<tr><td colspan="${used.length + 1}" class="empty">등록된 검사 항목이 없습니다.</td></tr>`}</tbody></table></div></div>
+  <div class="card hist"><h2>개정 이력</h2><div class="tw"><table><thead><tr><th>개정</th><th>일시</th><th>변경 내용</th><th>사유</th><th>작성 / 승인</th></tr></thead><tbody>
+   ${p.history.map(h => `<tr><td>${esc(h.std_rev)}</td><td>${esc(h.at)}</td><td class="pre">${esc(h.change)}</td><td>${esc(h.reason)}</td><td>${esc(h.author || "-")} / ${esc(h.approver || "-")}</td></tr>`).join("") || `<tr><td colspan="5" class="sub">이력이 없습니다.</td></tr>`}</tbody></table></div></div>
+  <p class="ponly">출력: ${esc(new Date().toLocaleString("ko-KR"))} · 출력 이후 개정될 수 있으니 최신 개정을 확인하세요.</p>`;
+  doc.scrollTop = 0;
+  const pick = (no, from) => {
+    $$("[data-no]", doc).forEach(e => e.classList.toggle("on", e.dataset.no === String(no)));
+    const t = $(from === "row" ? `.bal[data-no="${no}"]` : `tr[data-no="${no}"]`, doc);
+    if (!t) return;
+    if (from === "row") { const st = $(".stage"), a = t.getBoundingClientRect(), b = st.getBoundingClientRect(); st.scrollBy({ left: a.left - b.left - b.width / 2, top: a.top - b.top - b.height / 2, behavior: "smooth" }); st.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+    else t.scrollIntoView({ block: "nearest", behavior: "smooth" }); };
+  $$(".bal", doc).forEach(b => b.onclick = () => pick(b.dataset.no, "bal"));
+  $$(".spec tr[data-no]", doc).forEach(r => { r.onclick = () => pick(r.dataset.no, "row"); r.onkeydown = e => { if (e.key === "Enter") pick(r.dataset.no, "row"); }; });
+  $("#pr").onclick = () => print();
+  if (rev) { setupZoom(doc); $(".tools select", doc).onchange = e => paintPart(p, +e.target.value); }
+  if (me.edit) { $("#ep").onclick = () => editPart(p); $("#ei").onclick = () => editItems(p, rev); if (rev) $("#eb").onclick = () => location.hash = `#/balloons/${rev.id}`; }
+}
+
+async function editPart(p = {}) {
+  const ds = await api("/api/drawings").catch(e => toast(e.message));
+  if (!ds) return;
+  form(p.id ? "기본정보 수정" : "새 검사기준서", `<div class="two">${inp("품번", "part_no", p.part_no, "required")}${inp("차종", "car_model", p.car_model)}</div>${inp("품명", "name", p.name, "required")}
+   <label>도면<select name="drawing_id">${opt([["", "선택 안 함"], ...ds.map(d => [d.id, `${d.drawing_no} ${d.title}`])], p.drawing_id)}</select></label>
+   <div class="two"><label>안전특성<select name="safety">${opt(["해당없음", "안전-S", "법규-R", "중요-C"], p.safety)}</select></label><label>상태<select name="status">${opt(["사용", "작성중", "폐지"], p.status)}</select></label></div>${inp("비고", "note", p.note)}`,
+    async f => { const r = await api(p.id ? `/api/parts/${p.id}` : "/api/parts", p.id ? "PUT" : "POST", { ...vals(f), version: p.version }); toast("저장했습니다"); const h = `#/part/${p.id || r.id}`; if (location.hash === h) await route(); else location.hash = h; });
+}
+
+function editItems(p, rev) {
+  const start = p.items.length ? p.items : (rev?.balloons || []).map(b => ({ no: b.no }));
+  const row = (i = {}) => `<tr><td><input name="no" value="${esc(i.no)}" inputmode="numeric" aria-label="번호" style="min-width:50px"></td>${COLS.map(([k, t]) => `<td>${k === "kind" ? `<select name="kind" aria-label="구분">${opt(["", "S", "C", "일반"], i.kind)}</select>` : `<input name="${k}" aria-label="${t}" value="${esc(i[k])}">`}</td>`).join("")}<td><button type="button" class="danger" data-del>삭제</button></td></tr>`;
+  const f = form(`규격 수정: ${p.name} ${p.car_model}`, `${p.spec_checked ? "" : `<p class="warn">현재 도면과 규격을 비교하세요. 바뀐 값이 없으면 그대로 저장해도 확인한 것으로 기록됩니다.</p>`}
+   <div class="tw"><table class="edit"><thead><tr><th>No</th>${COLS.map(c => `<th>${c[1]}</th>`).join("")}<th></th></tr></thead><tbody>${start.map(row).join("") || row({ no: 1 })}</tbody></table></div>
+   <div><button type="button" id="more">항목 추가</button></div>
+   <div class="two">${inp("기준서 개정번호", "std_rev", p.std_rev || "00")}${inp("변경 사유", "reason", "", p.items.length ? 'placeholder="예: 도면 개정, 고객 요청"' : 'placeholder="제정"')}${inp("승인자", "approver", p.approver)}</div>`,
+    async f => {
+      const items = $$("tbody tr", f).map(tr => Object.fromEntries($$("input,select", tr).map(e => [e.name, e.value.trim()]))).filter(i => Object.values(i).some(Boolean));
+      const v = n => f.elements[n].value;
+      await api(`/api/parts/${p.id}/items`, "PUT", { items, version: p.version, std_rev: v("std_rev"), reason: v("reason") || (p.items.length ? "" : "제정"), approver: v("approver") });
+      toast("저장했습니다"); await route(); }, { wide: true });
+  $("#more").onclick = () => { const n = Math.max(0, ...$$("[name=no]", f).map(e => +e.value || 0)) + 1; $("tbody", f).insertAdjacentHTML("beforeend", row({ no: n })); $("tbody tr:last-child [name=name]", f).focus(); };
+  $("tbody", f).onclick = e => { if (e.target.matches("[data-del]")) e.target.closest("tr").remove(); };
+}
+
+// ── 번호 넣기 ──
+async function balloonPage(rid, my) {
+  if (!me.edit) { main.innerHTML = `<p class="empty">번호를 넣을 권한이 없습니다.</p>`; return; }
+  const ds = await api("/api/drawings"); if (my !== seq) return;
+  const d = ds.find(d => d.revs.some(r => r.id === rid)), rev = d?.revs.find(r => r.id === rid);
+  if (!d) throw Error("도면을 찾을 수 없습니다.");
+  const label = () => rev.numberings.length ? `넘버링 ${rev.rev}-${two(rev.numberings[0].num)}` : "넘버링 도면 없음";
+  let bs = rev.balloons.map(b => ({ ...b })), sel = null;
+  main.innerHTML = `<div class="page" style="max-width:none"><div class="tools"><b>${esc(d.drawing_no)} Rev ${esc(rev.rev)}</b> <span id="nrev">${esc(label())}</span><span class="sub">치수 옆을 누르면 번호가 붙습니다. 끌어서 옮길 수 있습니다.</span></div>
+   <div class="tools">${zoomTools}<label style="display:flex;align-items:center">선택한 번호 <input id="num" inputmode="numeric" style="width:70px" disabled></label><button id="del" class="danger" disabled>번호 삭제</button>
+   <span class="gap"></span><button id="back">닫기</button><button id="save" class="main">저장</button></div><div class="stage edit"><div class="sheets">${sheets(rev, [])}</div></div></div>`;
+  const draw = () => { $$(".bal").forEach(e => e.remove()); bs.forEach(b => $(`.pg[data-page="${b.page}"]`).insertAdjacentHTML("beforeend", bal(b)));
+    if (sel) $(`.bal[data-no="${sel.no}"]`).classList.add("on"); $("#num").disabled = $("#del").disabled = !sel; $("#num").value = sel ? sel.no : ""; };
+  const pos = (e, pg) => { const r = pg.getBoundingClientRect(), c = v => Math.min(1, Math.max(0, v)); return { x: c((e.clientX - r.left) / r.width), y: c((e.clientY - r.top) / r.height) }; };
+  const st = $(".stage"); let drag = null, wasDrag = false, from = null;
+  st.onpointerdown = e => { const t = e.target.closest(".bal"); wasDrag = false; if (!t) return; sel = drag = bs.find(b => b.no === +t.dataset.no); draw(); from = [e.clientX, e.clientY]; st.setPointerCapture(e.pointerId); };
+  st.onpointermove = e => { if (!drag || (from && Math.hypot(e.clientX - from[0], e.clientY - from[1]) < 4)) return; from = null; const pg = $(`.pg[data-page="${drag.page}"]`); Object.assign(drag, pos(e, pg)); dirty = true; const el = $(`.bal[data-no="${drag.no}"]`); el.style.left = drag.x * 100 + "%"; el.style.top = drag.y * 100 + "%"; };
+  st.onpointerup = st.onpointercancel = () => { wasDrag = !!drag; drag = null; };
+  st.onclick = e => { if (wasDrag) { wasDrag = false; return; } const pg = e.target.closest(".pg"); if (!pg || e.target.closest(".bal")) return;
+    let no = 1; while (bs.some(b => b.no === no)) no++; sel = { no, page: +pg.dataset.page, ...pos(e, pg) }; bs.push(sel); dirty = true; draw(); };
+  $("#num").onchange = e => { const n = +e.target.value; if (!Number.isInteger(n) || n < 1 || n > 999) toast("1~999 사이의 숫자를 입력하세요"); else if (bs.some(b => b !== sel && b.no === n)) toast(`${n}번은 이미 있습니다`); else { sel.no = n; dirty = true; } draw(); };
+  $("#del").onclick = () => { bs = bs.filter(b => b !== sel); sel = null; dirty = true; draw(); };
+  const send = async reason => { await api(`/api/revs/${rid}/balloons`, "PUT", { balloons: bs, version: rev.version, reason }); rev.version++; dirty = false;
+    rev.numberings.unshift({ num: rev.numberings.length }); $("#nrev").textContent = label(); toast(`넘버링 도면 ${rev.rev}-${two(rev.numberings[0].num)}(으)로 저장했습니다`); };
+  $("#save").onclick = () => rev.numberings.length
+    ? form(`넘버링 도면 개정: ${rev.rev}-${two(rev.numberings[0].num + 1)}`, inp("변경 사유", "reason", "", 'required placeholder="예: 검사 치수 추가"'), f => send(vals(f).reason))
+    : send("").catch(e => toast(e.message));
+  $("#back").onclick = () => history.length > 1 ? history.back() : location.hash = "#/drawings";
+  setupZoom(main); draw();
+}
+
+// ── 도면 ──
+const revFields = `<div class="two">${inp("리비전", "rev", "", "required")}${inp("개정일", "rev_date", "", 'type="date"')}</div>${inp("개정 내용", "note")}<label>도면 파일 (PDF, PNG, JPG)<input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg" required></label>`;
+async function drawingsPage(my) {
+  const ds = await api("/api/drawings"); if (my !== seq) return;
+  main.innerHTML = `<div class="page"><div class="tools"><input type="search" id="df" placeholder="도면번호, 품번, 품명 검색" aria-label="도면 검색" style="max-width:320px"><select id="dc" aria-label="차종">${opt([["", "모든 차종"], ...[...new Set(ds.flatMap(d => d.parts.map(p => p.car_model)))].filter(Boolean).sort()])}</select><span class="gap"></span>${me.edit ? `<button id="nd" class="main">도면 등록</button>` : ""}</div>
+  ${ds.map(d => `<div class="card" data-s="${esc([d.drawing_no, d.title, ...d.parts.flatMap(p => [p.part_no, p.name, p.car_model])].map(norm).join("|"))}" data-c="${esc(JSON.stringify(d.parts.map(p => p.car_model)))}"><div class="head"><h2 style="margin-right:auto">${esc(d.drawing_no)} <span class="tag">Rev ${esc(d.revs[0].rev)}</span></h2>${me.edit ? `<button data-add="${d.id}">적용 품번 추가</button><button data-rev="${d.id}">새 리비전</button>` : ""}</div>
+   ${applied(d.parts, true)}
+   ${d.revs.map(r => { const n = r.numberings[0]; return `<div class="rev ${r.is_current ? "" : "past"}"><h3>Rev ${esc(r.rev)} <span class="sub">${r.is_current ? "현재 적용" : "구버전"} ${esc(r.rev_date)} ${esc(r.note)}</span>${me.edit && !r.is_current ? `<button data-cur="${r.id}" data-name="${esc(r.rev)}">현재 적용으로</button>` : ""}</h3>
+    ${me.edit ? `<div class="doc-row"><b>원본 도면</b><span>${esc(r.filename)} <span class="sub">${r.pages}쪽</span></span><div class="acts"><a class="btn" href="/files/${r.id}">원본 저장</a></div></div>` : ""}
+    <div class="doc-row"><b>넘버링 도면</b><span>${n ? `<b>${esc(r.rev)}-${two(n.num)}</b> · 번호 ${n.count}개 <span class="sub">${esc(n.at)} ${esc(n.author)}</span>` : `<span class="miss">${r.balloons_ok ? "아직 없음" : "이전 리비전에서 복사한 번호의 위치를 확인하고 저장해야 만들어집니다"}</span>`}</span>
+     <div class="acts">${n ? `<a class="btn" href="#/numbered/${r.id}/${n.num}">보기</a><a class="btn" href="/numbered/${r.id}/${n.num}.pdf">PDF 저장</a><button data-h="${r.id}">이력</button>` : ""}${me.edit ? `<button data-b="${r.id}">${n ? "번호 수정" : "번호 넣기"}</button>` : ""}</div></div></div>`; }).join("")}
+   </div>`).join("") || `<p class="empty">등록된 도면이 없습니다.</p>`}<p class="empty" id="none" hidden>조건에 맞는 도면이 없습니다.</p></div>`;
+  const filter = () => { const q = $("#df").value.trim().split(/\s+/).map(norm), car = $("#dc").value; let shown = 0;
+    $$("[data-s]").forEach(c => { c.hidden = !q.every(w => c.dataset.s.includes(w)) || !!car && !JSON.parse(c.dataset.c).includes(car); shown += !c.hidden; }); $("#none").hidden = shown || !ds.length; };
+  $("#df").oninput = $("#dc").onchange = filter;
+  $$("[data-h]").forEach(b => b.onclick = () => {
+    const r = ds.flatMap(d => d.revs).find(r => r.id === +b.dataset.h);
+    dlg.className = "wide"; dlg.innerHTML = `<h2>넘버링 도면 이력: Rev ${esc(r.rev)}</h2><div class="tw"><table><thead><tr><th>개정</th><th>일시</th><th>작성자</th><th>변경 내용</th><th>사유</th><th>번호</th><th></th></tr></thead><tbody>${r.numberings.map((n, i) => `<tr><td><b>${esc(r.rev)}-${two(n.num)}</b>${i ? "" : " 최신"}</td><td>${esc(n.at)}</td><td>${esc(n.author)}</td><td>${esc(n.change)}</td><td>${esc(n.reason)}</td><td>${n.count}개</td><td><div class="acts"><a class="btn" data-go href="#/numbered/${r.id}/${n.num}">보기</a><a class="btn" href="/numbered/${r.id}/${n.num}.pdf">PDF 저장</a></div></td></tr>`).join("")}</tbody></table></div><div class="acts" style="margin-top:14px"><button data-x>닫기</button></div>`;
+    $("[data-x]", dlg).onclick = () => dlg.close(); $$("[data-go]", dlg).forEach(a => a.onclick = () => dlg.close()); dlg.showModal(); });
+  if (!me.edit) return;
+  $("#nd").onclick = () => {
+    const row = `<tr><td><input data-k="part_no" aria-label="품번" placeholder="품번"></td><td><input data-k="name" aria-label="품명" placeholder="품명"></td><td><input data-k="car_model" aria-label="적용 차종" placeholder="예: QL, CK"></td><td><button type="button" class="danger" data-del>삭제</button></td></tr>`;
+    const f = form("도면 등록", `${inp("도면번호", "drawing_no", "", "required")}
+      <div><h2 style="margin:0 0 6px">적용 품번</h2><table class="edit"><thead><tr><th>품번</th><th>품명</th><th>적용 차종 (여러 개는 쉼표로)</th><th></th></tr></thead><tbody>${row}</tbody></table><p class="sub" style="margin:6px 0">차종마다 규격을 따로 관리할 수 있도록 차종별 기준서가 만들어집니다.</p><button type="button" id="more">품번 추가</button></div>${revFields}`,
+      async f => {
+        const fd = new FormData(f), parts = $$("tbody tr", f).map(tr => Object.fromEntries($$("input", tr).map(i => [i.dataset.k, i.value.trim()]))).filter(p => Object.values(p).some(Boolean));
+        if (!parts.length) throw Error("적용 품번과 품명을 입력하세요.");
+        fd.set("parts", JSON.stringify(parts)); const r = await api("/api/drawings", "POST", fd); location.hash = `#/balloons/${r.rev_id}`; }, { wide: true, submit: "등록하고 번호 넣기" });
+    $("#more").onclick = () => $("tbody", f).insertAdjacentHTML("beforeend", row);
+    $("tbody", f).onclick = e => { if (e.target.matches("[data-del]")) e.target.closest("tr").remove(); }; };
+  $$("[data-add]").forEach(b => b.onclick = () => { const d = ds.find(d => d.id === +b.dataset.add); editPart({ drawing_id: d.id, name: d.parts[0]?.name, part_no: d.parts[0]?.part_no }); });
+  $$("[data-rev]").forEach(b => b.onclick = () => form("새 리비전", `${revFields}<label class="check"><input type="checkbox" name="current" value="1" checked>현재 적용 도면으로 사용</label><label class="check"><input type="checkbox" name="copy" value="1" checked>지금 도면의 번호를 복사</label>`, async f => { const r = await api(`/api/drawings/${b.dataset.rev}/revs`, "POST", new FormData(f)); location.hash = `#/balloons/${r.rev_id}`; }, { submit: "등록하고 번호 확인" }));
+  $$("[data-b]").forEach(b => b.onclick = () => location.hash = `#/balloons/${b.dataset.b}`);
+  $$("[data-cur]").forEach(b => b.onclick = async () => { if (!confirm(`Rev ${b.dataset.name}을(를) 현재 적용 도면으로 바꿀까요?`)) return; try { await api(`/api/revs/${b.dataset.cur}/current`, "PUT", {}); await route(); } catch (e) { toast(e.message); } });
+}
+
+// ── 넘버링 도면 보기 ──
+async function numberedPage(rid, num, my) {
+  const n = await api(`/api/numbered/${rid}/${num}`); if (my !== seq) return;
+  main.innerHTML = `<div class="page" style="max-width:none">${n.is_current && n.latest ? "" : `<div class="warn old">구버전 넘버링 도면입니다. 검사에 사용하지 마세요.</div>`}
+   <div class="tools"><b>${esc(n.drawing_no)} 넘버링 도면 ${esc(n.rev)}-${two(n.num)}</b><span class="sub">번호 ${n.balloons.length}개 · ${esc(n.at)} ${esc(n.author)}</span><span class="gap"></span>${zoomTools}<a class="btn" href="/numbered/${rid}/${num}.pdf">PDF 저장</a><button id="back">닫기</button></div>${applied(n.parts)}
+   <div class="stage tall"><div class="sheets">${sheets(n, n.balloons)}</div></div></div>`;
+  $("#back").onclick = () => location.hash = "#/drawings"; setupZoom(main);
+}
+
+// ── 계정 (관리자) ──
+async function usersPage(my) {
+  if (!me.boss) { main.innerHTML = `<p class="empty">관리자만 볼 수 있습니다.</p>`; return; }
+  const us = await api("/api/users"); if (my !== seq) return;
+  main.innerHTML = `<div class="page"><div class="tools"><span class="sub">보기: 조회·인쇄만 · 등록·개정: 기준서·도면 수정 · 관리자: 계정 관리까지</span><span class="gap"></span><button id="nu" class="main">계정 만들기</button></div>
+   <div class="card tw"><table><thead><tr><th>이름</th><th>아이디</th><th>권한</th><th>상태</th><th></th></tr></thead><tbody>${us.map(u => `<tr><td><b>${esc(u.name)}</b></td><td>${esc(u.login)}</td><td>${ROLE[u.role]}</td><td>${u.active ? u.must_change ? "첫 로그인 전" : "사용" : `<span class="sub">중지</span>`}</td><td><button data-u="${u.id}">수정</button></td></tr>`).join("")}</tbody></table></div></div>`;
+  const edit = (u = {}) => form(u.id ? `계정 수정: ${u.login}` : "계정 만들기", `${u.id ? "" : inp("아이디", "login", "", 'required autocomplete="off"')}${inp("이름", "name", u.name, "required")}
+    <label>권한<select name="role">${opt(Object.entries(ROLE), u.role || "viewer")}</select></label>
+    <label>${u.id ? "새 비밀번호 (바꿀 때만 입력)" : "첫 비밀번호"} (8자 이상)<input type="password" name="password" minlength="8" ${u.id ? "" : "required"} autocomplete="new-password"></label>
+    <p class="sub" style="margin:0">등록·개정과 관리자 계정은 첫 로그인 때 본인이 비밀번호를 바꿉니다. 보기 계정은 여러 명이 함께 쓸 수 있습니다.</p>
+    ${u.id ? `<label class="check"><input type="checkbox" name="active" value="1" ${u.active ? "checked" : ""}>사용 (끄면 바로 로그아웃됩니다)</label>` : ""}`,
+    async f => { await api(u.id ? `/api/users/${u.id}` : "/api/users", u.id ? "PUT" : "POST", { ...vals(f), version: u.version }); toast("저장했습니다"); await start(); });
+  $("#nu").onclick = () => edit(); $$("[data-u]").forEach(b => b.onclick = () => edit(us.find(u => u.id === +b.dataset.u)));
+}
+start().catch(e => main.innerHTML = `<p class="empty">${esc(e.message)}</p>`);

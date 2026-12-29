@@ -1,0 +1,766 @@
+"""검사기준서 처리부. 통신 포트를 열지 않고 run.py가 직접 호출한다. 권한: viewer(보기) < editor(등록·개정) < admin(계정 관리)."""
+import functools
+import hashlib
+import io
+import json
+import math
+import random
+import re
+import secrets
+import shutil
+import sqlite3
+import tempfile
+import time
+import unicodedata
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from flask import Flask, abort, g, jsonify, request, send_file, session
+from werkzeug.security import check_password_hash, generate_password_hash
+
+import db
+from db import Conflict, NotConnected, Store
+from numbered import make_pdf
+from render import TYPES, render
+
+PART = {"part_no": "품번", "name": "품명", "car_model": "차종", "safety": "안전특성", "status": "상태", "note": "비고"}
+ITEM = {"name": "항목", "kind": "구분", "spec": "규격", "lower": "하한", "upper": "상한", "method": "측정방법",
+        "gauge": "측정기", "sample": "샘플수", "criteria": "판정기준"}
+ROLES = {"viewer": 1, "editor": 2, "admin": 3}
+
+
+class Bad(Exception):
+    def __init__(self, msg, code=400):
+        self.msg, self.code = msg, code
+
+
+def clean(v):
+    return unicodedata.normalize("NFC", "" if v is None else str(v)).strip()
+
+
+def key(v):
+    return "".join(ch for ch in clean(v).casefold() if ch not in "- ._")
+
+
+def body():
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        raise Bad("잘못된 요청입니다.")
+    return d
+
+
+def rows(sql, *a):
+    return [dict(r) for r in g.con.execute(sql, a)]
+
+
+def one(sql, *a, missing="찾을 수 없습니다."):
+    r = g.con.execute(sql, a).fetchone()
+    if r is None:
+        raise Bad(missing, 404)
+    return dict(r)
+
+
+def ref(table, v, label):
+    if v in (None, ""):
+        return None
+    r = g.con.execute(f"SELECT id FROM {table} WHERE id=?", (v,)).fetchone()
+    if not r:
+        raise Bad(f"{label}을(를) 찾을 수 없습니다.")
+    return r["id"]
+
+
+def number(v, label):
+    v = clean(v)
+    if v:
+        try:
+            ok = math.isfinite(float(v))
+        except ValueError:
+            ok = False
+        if not ok:
+            raise Bad(f"{label}은 숫자만 입력하세요: {v}")
+    return v
+
+
+def positive(v, label):
+    if isinstance(v, bool) or not str(v).isascii() or not str(v).isdigit() or not 1 <= int(v) <= 999:
+        raise Bad(f"{label}는 1~999 사이의 숫자여야 합니다.")
+    return int(v)
+
+
+def parse_items(raw):
+    if not isinstance(raw, list) or not all(isinstance(i, dict) for i in raw):
+        raise Bad("잘못된 요청입니다.")
+    out = {}
+    for r in raw:
+        no = positive(r.get("no"), "번호")
+        if no in out:
+            raise Bad(f"{no}번이 두 번 있습니다.")
+        it = {k: clean(r.get(k)) for k in ITEM}
+        if not it["name"]:
+            raise Bad(f"{no}번의 검사 항목 이름이 비어 있습니다.")
+        for k in ("lower", "upper"):
+            it[k] = number(it[k], f"{no}번 {ITEM[k]}")
+        if it["lower"] and it["upper"] and float(it["lower"]) > float(it["upper"]):
+            raise Bad(f"{no}번의 하한이 상한보다 큽니다.")
+        m = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*~\s*(-?\d+(?:\.\d+)?)", it["spec"])
+        if m and any(it[k] and float(it[k]) != float(s) for k, s in zip(("lower", "upper"), m.groups())):
+            raise Bad(f"{no}번의 규격({it['spec']})과 하한·상한이 서로 다릅니다.")
+        out[no] = it
+    return out
+
+
+def diff_items(old, new):
+    out = []
+    for no in sorted(old.keys() | new.keys()):
+        if no not in old:
+            out.append(f"{no}번 추가: {new[no]['name']} {new[no]['spec']}".rstrip())
+        elif no not in new:
+            out.append(f"{no}번 삭제: {old[no]['name']} {old[no]['spec']}".rstrip())
+        else:
+            out += [f"{no}번 {ITEM[k]}: {old[no][k] or '(없음)'} → {new[no][k] or '(없음)'}"
+                    for k in ITEM if old[no][k] != new[no][k]]
+    return out
+
+
+def diff_balloons(old, new):
+    old, new = ({b["no"]: (b["page"], b["x"], b["y"]) for b in v} for v in (old, new))
+    groups = (("추가", new.keys() - old.keys()), ("삭제", old.keys() - new.keys()),
+              ("이동", {n for n in old.keys() & new.keys() if old[n] != new[n]}))
+    return " / ".join(f"{label}: {', '.join(f'{n}번' for n in sorted(ns))}" for label, ns in groups if ns)
+
+
+def add_history(pid, std_rev, change, reason="", author="", approver=""):
+    g.con.execute("INSERT INTO history(part_id,std_rev,at,change,reason,author,approver) VALUES(?,?,?,?,?,?,?)",
+                  (pid, std_rev, datetime.now().strftime("%Y-%m-%d %H:%M"), change, reason, author, approver))
+
+
+def drawing_revs(did):
+    revs = rows("SELECT * FROM revs WHERE drawing_id=? ORDER BY is_current DESC, id DESC", did)
+    for r in revs:
+        r["balloons"] = rows("SELECT no,page,x,y FROM balloons WHERE rev_id=? ORDER BY no", r["id"])
+        r["numberings"] = rows("""SELECT num,at,author,change,reason,json_array_length(balloons) count
+                                  FROM numberings WHERE rev_id=? ORDER BY num DESC""", r["id"])
+        if ROLES[g.user["role"]] < 2:
+            del r["filename"]
+    return revs
+
+
+def version_ok(d, row):
+    if d.get("version") != row["version"]:
+        raise Bad("그 사이 다른 사람이 먼저 수정했습니다. 새로고침한 뒤 다시 수정하세요.", 409)
+
+
+def fingerprint(pw):
+    return hashlib.sha256(pw.encode()).hexdigest()
+
+
+def load_user():
+    """요청마다 계정을 다시 확인하므로 중지·권한 변경·비밀번호 변경이 바로 적용된다."""
+    uid, fp = session.get("uid"), session.get("fp")
+    r = uid and g.con.execute("SELECT * FROM users WHERE id=? AND active=1", (uid,)).fetchone()
+    return dict(r) if r and fingerprint(r["password"]) == fp else None
+
+
+def sign_in(uid, hashed):
+    session.clear()
+    session.update(uid=uid, fp=fingerprint(hashed))
+    session.permanent = True
+
+
+def has_admin():
+    return bool(g.con.execute("SELECT 1 FROM users WHERE role='admin' AND active=1").fetchone())
+
+
+def new_password(v):
+    pw = str(v or "")
+    if len(pw) < 8:
+        raise Bad("비밀번호는 8자 이상이어야 합니다.")
+    return generate_password_hash(pw)
+
+
+def user_name(d):
+    name = clean(d.get("name"))
+    if not name:
+        raise Bad("이름을 입력하세요.")
+    return name
+
+
+def login_id(d):
+    v = clean(d.get("login")).casefold()
+    if not v or len(v.split()) > 1:
+        raise Bad("아이디를 공백 없이 입력하세요.")
+    return v
+
+
+def applied(did):
+    return rows("""SELECT id,part_no,name,car_model FROM parts WHERE drawing_id=? AND status<>'폐지'
+                   ORDER BY car_model,part_no""", did)
+
+
+def create_app(home, folder=None, demo=False):
+    """home: 이 PC의 설정·사본 폴더, folder: 데이터 폴더(없으면 저장된 연결을 사용)"""
+    home = Path(home).resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    conf_path = home / "config.json"
+
+    def save_conf():
+        conf_path.write_text(json.dumps(conf), encoding="utf-8")
+        conf_path.chmod(0o600)
+
+    try:
+        conf = json.loads(conf_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        conf = {}
+    if "secret" not in conf:
+        conf["secret"] = secrets.token_hex(32)
+        save_conf()
+
+    app = Flask(__name__)
+    app.secret_key = conf["secret"]
+    app.json.ensure_ascii = False
+    app.config.update(MAX_CONTENT_LENGTH=60 * 1024 * 1024, SESSION_COOKIE_SAMESITE="Strict",
+                      SESSION_COOKIE_NAME="inspection_" + hashlib.sha256(str(home).encode()).hexdigest()[:8], SESSION_REFRESH_EACH_REQUEST=False, PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
+    fails = {}
+    link = {"path": str(folder or conf.get("folder") or ""), "store": None}
+
+    def store():
+        if not link["path"]:
+            raise NotConnected
+        if not link["store"]:
+            root = db.find(Path(link["path"]))
+            if not root or db.is_sync_folder(root) and not demo:
+                raise NotConnected
+            link["store"] = Store(root, home)
+        return link["store"]
+
+    def write(fn):
+        """최신 DB의 사본에서 fn을 실행하고 새 버전으로 올린다. 다른 PC가 먼저 저장했으면 최신본에서 다시 한다."""
+        @functools.wraps(fn)
+        def run(*a, **kw):
+            st = store()
+            try:
+                for attempt in range(25):
+                    if attempt:
+                        time.sleep(random.uniform(.02, .1) * min(attempt, 5))
+                    base, tmp = st.checkout()
+                    g.pop("con").close()
+                    g.con = db.connect(tmp)
+                    try:
+                        out = fn(*a, **kw)
+                        g.con.close()
+                        st.publish(base, tmp)
+                        g.done = True
+                        return out
+                    except Conflict:
+                        continue
+                    except PermissionError:
+                        raise Bad("네트워크 폴더에 쓰기 권한이 없습니다. 폴더 관리자에게 권한을 요청하세요.", 403)
+                    except OSError as e:
+                        raise NotConnected from e
+                    finally:
+                        g.con.close()
+                        tmp.unlink(missing_ok=True)
+                raise Bad("여러 사람이 동시에 저장하고 있습니다. 잠시 뒤 다시 저장하세요.", 409)
+            finally:
+                made = g.pop("made", None)
+                if made and not g.get("done"):
+                    shutil.rmtree(made[0], ignore_errors=True)
+        return run
+
+    @app.before_request
+    def guard():
+        if request.method not in ("GET", "HEAD"):
+            origin = request.headers.get("Origin")
+            if origin and urlsplit(origin).netloc != request.host:
+                raise Bad("다른 사이트에서 온 요청은 처리하지 않습니다.", 403)
+        if request.path in ("/", "/api/state", "/api/connect", "/api/logout") or request.path.startswith("/static/"):
+            return
+        g.con = store().open()
+        if request.path in ("/api/setup", "/api/login"):
+            return
+        g.user = load_user()
+        if not g.user:
+            raise Bad("로그인이 필요합니다.", 401)
+        if request.path == "/api/me/password":
+            need = 2   # 보기 계정은 여럿이 함께 쓸 수 있어 관리자만 바꾼다
+        elif g.user["must_change"]:
+            raise Bad("먼저 비밀번호를 바꿔야 합니다.", 403)
+        elif request.path.startswith("/api/users"):
+            need = 3
+        elif request.method not in ("GET", "HEAD") or request.path.startswith("/files/"):
+            need = 2
+        else:
+            need = 1
+        if ROLES[g.user["role"]] < need:
+            raise Bad("이 작업을 할 권한이 없습니다.", 403)
+
+    @app.teardown_request
+    def close(exc):
+        con = g.pop("con", None)
+        if con:
+            con.close()
+
+    @app.after_request
+    def headers(r):
+        r.headers["X-Content-Type-Options"] = "nosniff"
+        r.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+        if request.path.startswith(("/api/", "/static/")) or request.path == "/":
+            r.headers["Cache-Control"] = "no-cache"
+        return r
+
+    @app.errorhandler(Bad)
+    def bad(e):
+        return jsonify(error=e.msg), e.code
+
+    @app.errorhandler(NotConnected)
+    def offline(e):
+        return jsonify(error="네트워크 폴더에 연결할 수 없습니다. 사내망 연결과 폴더 접근 권한을 확인하세요."), 503
+
+    @app.errorhandler(413)
+    def too_big(e):
+        return jsonify(error="파일이 너무 큽니다. 60MB 이하로 올려주세요."), 413
+
+    @app.get("/")
+    def index():
+        return send_file(Path(__file__).parent / "static" / "index.html")
+
+    # ── 연결·로그인 ──
+    @app.get("/api/state")
+    def state():
+        out = dict(demo=demo, path=link["path"], connected=False,
+                   user=None, needs_setup=False, version=None)
+        try:
+            out["version"] = f"{store().id}-{store().number()}"
+            g.con = store().open()
+            u = load_user()
+            out.update(connected=True, needs_setup=not has_admin(),
+                       user=u and {k: u[k] for k in ("login", "name", "role", "must_change")})
+        except NotConnected:
+            pass
+        return jsonify(out)
+
+    @app.post("/api/connect")
+    def connect_folder():
+        if demo:
+            raise Bad("예시에서는 데이터 폴더를 바꿀 수 없습니다.", 403)
+        d = body()
+        raw = str(d.get("path") or "").strip().strip('"').strip()
+        path = Path(raw)
+        if not raw or not path.is_absolute():
+            raise Bad("폴더의 전체 경로를 입력하세요. 예: \\\\서버\\공유폴더\\검사기준서")
+        if db.is_sync_folder(path):
+            raise Bad("OneDrive 같은 동기화 폴더는 여러 명이 동시에 저장하면 내용이 사라질 수 있어 쓸 수 없습니다. 사내 네트워크 폴더를 선택하세요.")
+        try:
+            if not path.is_dir():
+                raise Bad("폴더를 찾을 수 없습니다. 경로와 네트워크 연결을 확인하세요.")
+            root = db.find(path)
+            if not root:
+                if not d.get("create"):
+                    return jsonify(need_create=True)
+                root = Store.create(path, home).root
+            new = Store(root, home)
+            new.number()
+        except PermissionError:
+            raise Bad("이 폴더에 접근하거나 저장할 권한이 없습니다.", 403)
+        except (OSError, NotConnected, Conflict):
+            raise Bad("이 폴더에 연결하지 못했습니다. 네트워크 상태를 확인하고 다시 시도하세요.")
+        link.update(path=str(root), store=new)
+        conf["folder"] = str(root)
+        save_conf()
+        return jsonify(ok=True)
+
+    @app.post("/api/setup")
+    @write
+    def setup():
+        if has_admin():
+            raise Bad("관리자 계정이 이미 있습니다.", 403)
+        d = body()
+        login, name, hashed = login_id(d), user_name(d), new_password(d.get("password"))
+        try:
+            uid = g.con.execute("INSERT INTO users(login,name,role,password) VALUES(?,?,'admin',?)", (login, name, hashed)).lastrowid
+        except sqlite3.IntegrityError:
+            raise Bad("이미 있는 아이디입니다.")
+        g.con.commit()
+        sign_in(uid, hashed)
+        return jsonify(ok=True)
+
+    @app.post("/api/login")
+    def login():
+        d, now = body(), time.time()
+        login = clean(d.get("login")).casefold()
+        recent = [t for t in fails.get(login, []) if now - t < 300]
+        if len(recent) >= 5:
+            raise Bad("로그인에 5번 실패했습니다. 5분 뒤에 다시 시도하세요.", 429)
+        u = g.con.execute("SELECT id,password FROM users WHERE login=? AND active=1", (login,)).fetchone()
+        if not u or not check_password_hash(u["password"], str(d.get("password") or "")):
+            fails[login] = recent + [now]
+            raise Bad("아이디 또는 비밀번호가 맞지 않습니다.", 401)
+        fails.pop(login, None)
+        sign_in(u["id"], u["password"])
+        return jsonify(ok=True)
+
+    @app.put("/api/me/password")
+    @write
+    def my_password():
+        d = body()
+        if not check_password_hash(g.user["password"], str(d.get("old") or "")):
+            raise Bad("지금 비밀번호가 맞지 않습니다.")
+        if d.get("old") == d.get("new"):
+            raise Bad("지금과 다른 비밀번호를 입력하세요.")
+        hashed = new_password(d.get("new"))
+        g.con.execute("UPDATE users SET password=?,must_change=0,version=version+1 WHERE id=?", (hashed, g.user["id"]))
+        g.con.commit()
+        sign_in(g.user["id"], hashed)
+        return jsonify(ok=True)
+
+    # ── 계정 (관리자) ──
+    @app.get("/api/users")
+    def users():
+        return jsonify(rows("SELECT id,login,name,role,active,must_change,version FROM users ORDER BY active DESC,name"))
+
+    def role_of(d):
+        if d.get("role") not in ROLES:
+            raise Bad("권한을 선택하세요.")
+        return d["role"]
+
+    @app.post("/api/users")
+    @write
+    def user_add():
+        d = body()
+        role = role_of(d)
+        try:
+            uid = g.con.execute("INSERT INTO users(login,name,role,password,must_change) VALUES(?,?,?,?,?)",
+                                (login_id(d), user_name(d), role, new_password(d.get("password")), int(role != "viewer"))).lastrowid
+        except sqlite3.IntegrityError:
+            raise Bad("이미 있는 아이디입니다.")
+        g.con.commit()
+        return jsonify(id=uid)
+
+    @app.put("/api/users/<int:uid>")
+    @write
+    def user_edit(uid):
+        d = body()
+        old = one("SELECT * FROM users WHERE id=?", uid)
+        version_ok(d, old)
+        role = role_of(d)
+        pw, change = old["password"], old["must_change"]
+        if d.get("password"):
+            pw, change = new_password(d["password"]), int(uid != g.user["id"])
+        if role == "viewer":
+            change = 0
+        g.con.execute("UPDATE users SET name=?,role=?,active=?,password=?,must_change=?,version=version+1 WHERE id=?",
+                      (user_name(d), role, int(bool(d.get("active"))), pw, change, uid))
+        if not has_admin():
+            raise Bad("관리자가 한 명도 남지 않게 됩니다. 다른 관리자를 먼저 지정하세요.")
+        g.con.commit()
+        if uid == g.user["id"]:
+            sign_in(uid, pw)
+        return jsonify(ok=True)
+
+    @app.post("/api/logout")
+    def logout():
+        session.clear()
+        return jsonify(ok=True)
+
+    # ── 기준서 ──
+    @app.get("/api/parts")
+    def parts():
+        words = [key(w) for w in clean(request.args.get("q")).split()]
+        out = []
+        for p in rows("""SELECT p.id,p.part_no,p.name,p.car_model,p.status,p.std_rev,p.safety,
+                         d.drawing_no,r.rev FROM parts p
+                         LEFT JOIN drawings d ON d.id=p.drawing_id
+                         LEFT JOIN revs r ON r.drawing_id=d.id AND r.is_current=1
+                         ORDER BY p.name,p.car_model,p.part_no"""):
+            if p["status"] == "폐지" and not request.args.get("all"):
+                continue
+            hay = "|".join(key(p[k]) for k in ("part_no", "name", "car_model", "drawing_no"))
+            if all(w in hay for w in words):
+                out.append(p)
+        return jsonify(out)
+
+    @app.get("/api/parts/<int:pid>")
+    def part(pid):
+        p = one("SELECT * FROM parts WHERE id=?", pid, missing="검사기준서를 찾을 수 없습니다.")
+        p["items"] = rows("SELECT * FROM items WHERE part_id=? ORDER BY no", pid)
+        p["history"] = rows("SELECT * FROM history WHERE part_id=? ORDER BY id DESC", pid)
+        p["drawing"], p["variants"], p["spec_checked"] = None, [], True
+        if p["drawing_id"]:
+            d = p["drawing"] = one("SELECT * FROM drawings WHERE id=?", p["drawing_id"])
+            d["revs"] = drawing_revs(d["id"])
+            p["spec_checked"] = not p["items"] or p["checked_rev_id"] == d["revs"][0]["id"]
+            p["variants"] = rows("""SELECT id,part_no,car_model FROM parts WHERE drawing_id=? AND
+                                    (status<>'폐지' OR id=?) ORDER BY car_model,part_no""", d["id"], pid)
+        return jsonify(p)
+
+    def part_values():
+        d = body()
+        v = {k: clean(d.get(k)) for k in PART}
+        v["safety"], v["status"] = v["safety"] or "해당없음", v["status"] or "사용"
+        if not v["part_no"] or not v["name"]:
+            raise Bad("품번과 품명은 꼭 입력하세요.")
+        v["drawing_id"] = ref("drawings", d.get("drawing_id"), "도면")
+        return v
+
+    @app.post("/api/parts")
+    @write
+    def part_add():
+        v = part_values()
+        try:
+            cur = g.con.execute(f"INSERT INTO parts({','.join(v)}) VALUES({','.join('?' * len(v))})", tuple(v.values()))
+        except sqlite3.IntegrityError:
+            raise Bad("같은 품번·차종의 기준서가 이미 있습니다.")
+        g.con.commit()
+        return jsonify(id=cur.lastrowid)
+
+    @app.put("/api/parts/<int:pid>")
+    @write
+    def part_edit(pid):
+        v = part_values()
+        g.con.execute("BEGIN IMMEDIATE")
+        old = one("SELECT * FROM parts WHERE id=?", pid)
+        version_ok(body(), old)
+        change = [f"{PART[k]}: {old[k] or '(없음)'} → {v[k] or '(없음)'}" for k in PART if old[k] != v[k]]
+        if old["drawing_id"] != v["drawing_id"]:
+            a, b = (one("SELECT drawing_no FROM drawings WHERE id=?", i)["drawing_no"] if i else "(없음)"
+                    for i in (old["drawing_id"], v["drawing_id"]))
+            change.append(f"도면: {a} → {b}")
+        try:
+            g.con.execute(f"UPDATE parts SET version=version+1,{','.join(k + '=?' for k in v)} WHERE id=?", (*v.values(), pid))
+        except sqlite3.IntegrityError:
+            raise Bad("같은 품번·차종의 기준서가 이미 있습니다.")
+        if change:
+            add_history(pid, old["std_rev"], "\n".join(change), "기본정보 변경", g.user["name"])
+        g.con.commit()
+        return jsonify(ok=True)
+
+    @app.put("/api/parts/<int:pid>/items")
+    @write
+    def items_save(pid):
+        d = body()
+        new = parse_items(d.get("items"))
+        g.con.execute("BEGIN IMMEDIATE")
+        p = one("SELECT * FROM parts WHERE id=?", pid)
+        version_ok(d, p)
+        old = {r["no"]: {k: r[k] for k in ITEM} for r in rows("SELECT * FROM items WHERE part_id=?", pid)}
+        change = diff_items(old, new)
+        reason, std_rev = clean(d.get("reason")), clean(d.get("std_rev")) or p["std_rev"] or "00"
+        if change and old and not reason:
+            raise Bad("변경 사유를 입력하세요.")
+        cur = g.con.execute("SELECT id,rev FROM revs WHERE drawing_id=? AND is_current=1", (p["drawing_id"],)).fetchone()
+        if not change:
+            change = [f"도면 Rev {cur['rev']} 확인, 규격 변경 없음" if cur else "규격 변경 없음"]
+        author = g.user["name"]
+        approver = clean(d.get("approver")) or p["approver"]
+        g.con.execute("DELETE FROM items WHERE part_id=?", (pid,))
+        g.con.executemany(f"INSERT INTO items(part_id,no,{','.join(ITEM)}) VALUES(?,?,{','.join('?' * len(ITEM))})",
+                          [(pid, no, *it.values()) for no, it in new.items()])
+        g.con.execute("UPDATE parts SET version=version+1,std_rev=?,author=?,approver=?,checked_rev_id=? WHERE id=?",
+                      (std_rev, author, approver, cur["id"] if cur else None, pid))
+        add_history(pid, std_rev, "\n".join(change), reason, author, approver)
+        g.con.commit()
+        return jsonify(version=p["version"] + 1)
+
+    # ── 도면 ──
+    @app.get("/api/drawings")
+    def drawings():
+        out = rows("SELECT * FROM drawings ORDER BY drawing_no")
+        for d in out:
+            d["revs"] = drawing_revs(d["id"])
+            d["parts"] = applied(d["id"])
+        return jsonify(out)
+
+    def add_rev(did, current, copy):
+        rev, f = clean(request.form.get("rev")), request.files.get("file")
+        if not rev:
+            raise Bad("도면 리비전을 입력하세요.")
+        if not f or not f.filename:
+            raise Bad("도면 파일을 선택하세요.")
+        filename = clean(f.filename).replace("\\", "/").split("/")[-1]
+        ext = Path(filename).suffix.lower()
+        if ext not in TYPES:
+            raise Bad("PDF, PNG, JPG 도면만 등록할 수 있습니다.")
+        prev = g.con.execute("SELECT id FROM revs WHERE drawing_id=? AND is_current=1", (did,)).fetchone()
+        if g.con.execute("SELECT 1 FROM revs WHERE drawing_id=? AND rev=?", (did, rev)).fetchone():
+            raise Bad(f"Rev {rev}은(는) 이미 등록되어 있습니다.")
+        # 충돌로 다시 실행될 때는 이미 올린 도면 파일을 그대로 쓴다
+        if "made" not in g:
+            g.made = upload(f, ext)
+        dest, pages = g.made
+        if current:
+            g.con.execute("UPDATE revs SET is_current=0 WHERE drawing_id=?", (did,))
+        rid = g.con.execute("""INSERT INTO revs(drawing_id,rev,rev_date,note,filename,pages,is_current,balloons_ok,folder)
+                               VALUES(?,?,?,?,?,?,?,?,?)""",
+                            (did, rev, clean(request.form.get("rev_date")), clean(request.form.get("note")),
+                             filename, pages, int(current), int(not (copy and prev)), dest.name)).lastrowid
+        if copy and prev:
+            g.con.execute("INSERT INTO balloons SELECT ?,no,page,x,y FROM balloons WHERE rev_id=? AND page<=?",
+                          (rid, prev["id"], pages))
+        g.con.commit()
+        return rid
+
+    def upload(f, ext):
+        """이 PC에서 변환한 뒤 네트워크 폴더로 복사한다."""
+        with tempfile.TemporaryDirectory(dir=home) as tmp:
+            src = Path(tmp) / f"original{ext}"
+            f.save(src)
+            try:
+                pages = render(src, Path(tmp))
+            except ValueError as e:
+                raise Bad(str(e))
+            dest = store().root / "drawings" / uuid.uuid4().hex
+            dest.mkdir()
+            try:
+                for p in Path(tmp).iterdir():
+                    shutil.copyfile(p, dest / p.name)
+            except BaseException:
+                shutil.rmtree(dest, ignore_errors=True)
+                raise
+        return dest, pages
+
+    def applied_parts():
+        """도면 등록 때 함께 적은 품번·품명·차종. 차종은 쉼표로 여러 개 적을 수 있다."""
+        try:
+            raw = json.loads(request.form.get("parts") or "[]")
+        except ValueError:
+            raw = None
+        if not isinstance(raw, list) or not all(isinstance(p, dict) for p in raw):
+            raise Bad("잘못된 요청입니다.")
+        out = {}
+        for p in raw:
+            no, name = clean(p.get("part_no")), clean(p.get("name"))
+            if not no or not name:
+                raise Bad("적용 품번과 품명을 모두 입력하세요.")
+            for car in [c.strip() for c in clean(p.get("car_model")).split(",") if c.strip()] or [""]:
+                out[no, car] = name
+        return out
+
+    @app.post("/api/drawings")
+    @write
+    def drawing_add():
+        no, parts = clean(request.form.get("drawing_no")), applied_parts()
+        if not no:
+            raise Bad("도면번호를 입력하세요.")
+        try:
+            did = g.con.execute("INSERT INTO drawings(drawing_no,title) VALUES(?,?)",
+                                (no, clean(request.form.get("title")) or next(iter(parts.values()), ""))).lastrowid
+        except sqlite3.IntegrityError:
+            raise Bad("이미 등록된 도면번호입니다. 도면 목록에서 '새 리비전'으로 추가하세요.")
+        for (part_no, car), name in parts.items():
+            old = g.con.execute("SELECT id,drawing_id FROM parts WHERE part_no=? AND car_model=?", (part_no, car)).fetchone()
+            if old and old["drawing_id"]:
+                raise Bad(f"{part_no} {car}은(는) 이미 다른 도면에 연결되어 있습니다. 기준서의 '기본정보 수정'에서 도면을 바꾸세요.")
+            if old:
+                g.con.execute("UPDATE parts SET drawing_id=?,version=version+1 WHERE id=?", (did, old["id"]))
+                add_history(old["id"], "", f"도면: (없음) → {no}", "도면 등록", g.user["name"])
+            else:
+                g.con.execute("INSERT INTO parts(part_no,name,car_model,drawing_id) VALUES(?,?,?,?)", (part_no, name, car, did))
+        return jsonify(id=did, rev_id=add_rev(did, True, False))
+
+    @app.post("/api/drawings/<int:did>/revs")
+    @write
+    def rev_add(did):
+        one("SELECT id FROM drawings WHERE id=?", did)
+        return jsonify(rev_id=add_rev(did, bool(request.form.get("current")), bool(request.form.get("copy"))))
+
+    @app.put("/api/revs/<int:rid>/current")
+    @write
+    def rev_current(rid):
+        r = one("SELECT drawing_id FROM revs WHERE id=?", rid)
+        g.con.execute("UPDATE revs SET is_current=(id=?) WHERE drawing_id=?", (rid, r["drawing_id"]))
+        g.con.commit()
+        return jsonify(ok=True)
+
+    @app.put("/api/revs/<int:rid>/balloons")
+    @write
+    def balloons_save(rid):
+        d = body()
+        raw, row = d.get("balloons"), one("SELECT pages,version FROM revs WHERE id=?", rid)
+        version_ok(d, row)
+        pages = row["pages"]
+        if not isinstance(raw, list) or not all(isinstance(b, dict) for b in raw):
+            raise Bad("잘못된 요청입니다.")
+        out = {}
+        for b in raw:
+            no, page = positive(b.get("no"), "번호"), positive(b.get("page"), "쪽")
+            x, y = b.get("x"), b.get("y")
+            if no in out:
+                raise Bad(f"{no}번이 도면에 두 번 있습니다.")
+            if page > pages or not all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in (x, y)):
+                raise Bad(f"{no}번 위치가 도면을 벗어났습니다.")
+            out[no] = {"no": no, "page": page, "x": x, "y": y}
+        new, reason = [out[n] for n in sorted(out)], clean(d.get("reason"))
+        last = g.con.execute("SELECT num,balloons FROM numberings WHERE rev_id=? ORDER BY num DESC LIMIT 1", (rid,)).fetchone()
+        change = diff_balloons(json.loads(last["balloons"]), new) if last else "처음 등록"
+        if not change:
+            raise Bad("바뀐 번호가 없습니다.")
+        if not last and not new:
+            raise Bad("번호를 하나 이상 넣으세요.")
+        if last and not reason:
+            raise Bad("변경 사유를 입력하세요.")
+        g.con.execute("DELETE FROM balloons WHERE rev_id=?", (rid,))
+        g.con.executemany("INSERT INTO balloons VALUES(?,:no,:page,:x,:y)".replace("?", str(int(rid))), new)
+        g.con.execute("INSERT INTO numberings VALUES(?,?,?,?,?,?,?)",
+                      (rid, last["num"] + 1 if last else 0, datetime.now().strftime("%Y-%m-%d %H:%M"), g.user["name"],
+                       change, reason, json.dumps(new)))
+        g.con.execute("UPDATE revs SET balloons_ok=1,version=version+1 WHERE id=?", (rid,))
+        g.con.commit()
+        return jsonify(ok=True)
+
+    def numbering(rid, num):
+        r = one("""SELECT n.num,n.at,n.author,n.change,n.reason,n.balloons,v.id,v.drawing_id,v.rev,v.pages,v.folder,v.is_current,
+                   d.drawing_no,d.title,n.num=(SELECT MAX(num) FROM numberings WHERE rev_id=v.id) latest
+                   FROM numberings n JOIN revs v ON v.id=n.rev_id JOIN drawings d ON d.id=v.drawing_id
+                   WHERE n.rev_id=? AND n.num=?""", rid, num, missing="넘버링 도면을 찾을 수 없습니다.")
+        r["balloons"], r["parts"] = json.loads(r["balloons"]), applied(r["drawing_id"])
+        return r
+
+    def describe(parts):
+        """품번·품명별로 묶어 '품번 품명 [차종, 차종]' 목록으로 만든다."""
+        groups = {}
+        for p in parts:
+            groups.setdefault((p["part_no"], p["name"]), []).append(p["car_model"])
+        return [f"{no} {name}" + (f" [{', '.join(filter(None, cars))}]" if any(cars) else "") for (no, name), cars in groups.items()]
+
+    @app.get("/api/numbered/<int:rid>/<int:num>")
+    def numbered(rid, num):
+        return jsonify(numbering(rid, num))
+
+    @app.get("/numbered/<int:rid>/<int:num>.pdf")
+    def numbered_pdf(rid, num):
+        n = numbering(rid, num)
+        name = f"{n['drawing_no']} Rev {n['rev']}-{num:02d}"
+        old = "" if n["is_current"] and n["latest"] else "[구버전] "
+        stamp = f"{old}넘버링 도면 {name}   {n['at']} {n['author']}   출력 {datetime.now():%Y-%m-%d %H:%M}"
+        pdf = make_pdf([local_copy(n["folder"], f"{i}.png") for i in range(1, n["pages"] + 1)], n["balloons"], stamp, describe(n["parts"]), name)
+        return send_file(io.BytesIO(pdf), mimetype="application/pdf", as_attachment=True,
+                         download_name=re.sub(r'[\\/:*?"<>|]', "_", name) + " 넘버링.pdf")
+
+    def local_copy(folder, name):
+        """도면은 등록 후 바뀌지 않으므로 이 PC에 한 번만 복사해 두고 쓴다."""
+        st = store()
+        local = st.cache / "drawings" / folder / name
+        if not local.is_file():
+            try:
+                db.copy_new(st.root / "drawings" / folder / name, local)
+            except FileNotFoundError:
+                abort(404)
+            except OSError as e:
+                raise NotConnected from e
+        return local
+
+    @app.get("/pages/<folder>/<int:page>.png")
+    def page_png(folder, page):
+        if not re.fullmatch(r"[0-9a-f]{32}", folder):
+            abort(404)
+        return send_file(local_copy(folder, f"{page}.png"), max_age=86400)
+
+    @app.get("/files/<int:rid>")
+    def original(rid):
+        r = one("SELECT filename,folder FROM revs WHERE id=?", rid)
+        return send_file(local_copy(r["folder"], f"original{Path(r['filename']).suffix.lower()}"),
+                         as_attachment=True, download_name=r["filename"])
+
+    return app
