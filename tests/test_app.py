@@ -737,11 +737,11 @@ def test_new_signature_image_keeps_signed_documents(c):
 
 
 def test_print_settings(app, c):
-    assert c.get("/api/settings").json == {"slots": ["작성", "검토", "승인"], "paper": "A4", "orient": "portrait", "signature": None}
+    assert c.get("/api/settings").json == {"slots": ["작성", "검토", "승인"], "paper": "A4", "orient": "portrait", "majors": ["외관", "재질", "기타"], "signature": None}
     good = {"slots": ["담당", "팀장"], "paper": "A3", "orient": "landscape"}
     assert c.put("/api/settings", json=good).status_code == 200
     e = account(app, c, "editor")
-    assert e.get("/api/settings").json == {**good, "signature": None}
+    assert e.get("/api/settings").json == {**good, "majors": ["외관", "재질", "기타"], "signature": None}
     assert e.put("/api/settings", json=good).status_code == 403
     for bad in ({"slots": ["가", "가"]}, {"slots": [str(i) for i in range(7)]}, {"slots": ["가" * 11]}, {"slots": "가"}, {"paper": "B5"}, {"orient": "x"}):
         assert c.put("/api/settings", json={**good, **bad}).status_code == 400, bad
@@ -765,3 +765,142 @@ def test_new_admin_does_not_inherit_signature(app, c, share, tmp_path):
     db.Store(share, tmp_path / "r").reset_admin()
     n = app.test_client(); assert n.post("/api/setup", json=ADMIN).status_code == 200
     assert n.get("/api/settings").json["signature"] is None
+
+
+# ── 대분류·소분류, 밀시트 기준 ──
+LOOK = {"major": "외관", "minor": "표면", "name": "흠", "spec": "없을 것", "gauge": "육안"}
+COLOR = {"major": "외관", "minor": "색상", "name": "도장 색상", "spec": "한도견본과 같을 것"}
+MILL = {"major": "재질", "minor": "밀시트", "name": "화학성분", "spec": "밀시트 기준 만족"}
+
+
+def put_spec(c, pid, items=None, checks=None, reason="변경"):
+    p = get(c, pid); d = {"items": items if items is not None else p["items"], "version": p["version"], "reason": reason}
+    return c.put(f"/api/parts/{pid}/items", json=d if checks is None else {**d, "checks": checks})
+
+
+def labels(p): return [(x["label"], x["minor"], x["name"]) for x in p["checks"]]
+
+
+def test_checks_are_grouped_and_numbered_apart_from_drawing(c):
+    pid, _ = ready(c)
+    r = put_spec(c, pid, [{"no": 1, "name": "자유장", "spec": "10", "minor": "길이"}], [LOOK, MILL, COLOR])
+    assert r.status_code == 200, r.json
+    p = get(c, pid)
+    assert labels(p) == [("외관-1", "표면", "흠"), ("외관-2", "색상", "도장 색상"), ("재질-1", "밀시트", "화학성분")]
+    assert [(i["no"], i["minor"]) for i in p["items"]] == [(1, "길이")]
+    assert "외관 추가: 흠 없을 것" in p["history"][0]["change"]
+    n = p["version"]
+    assert put_spec(c, pid, checks=[{**LOOK, "spec": "깊이 0.1 이하"}, MILL]).status_code == 200
+    change = get(c, pid)["history"][0]["change"]
+    assert "외관 '흠' 규격: 없을 것 → 깊이 0.1 이하" in change and "외관 삭제: 도장 색상" in change and get(c, pid)["version"] == n + 1
+
+
+def test_bad_checks_rejected(c):
+    pid, _ = ready(c)
+    for bad in ([{**LOOK, "major": "없는분류"}], [{**LOOK, "major": "DIM'S"}], [{**LOOK, "name": ""}], [LOOK, LOOK],
+                [{**LOOK, "lower": "가"}], [{**LOOK, "lower": "2", "upper": "1"}], "x", ["x"]):
+        assert put_spec(c, pid, checks=bad).status_code == 400, bad
+    assert get(c, pid)["checks"] == []
+
+
+def test_program_v1_0_2_does_not_erase_checks(c):
+    pid, _ = ready(c)
+    put_spec(c, pid, [{"no": 1, "name": "자유장", "minor": "길이"}], [LOOK])
+    p = get(c, pid)       # 예전 프로그램은 minor와 checks를 모르고 items만 보낸다
+    r = c.put(f"/api/parts/{pid}/items", json={"items": [{"no": 1, "name": "자유장", "spec": "11"}], "version": p["version"], "reason": "변경"})
+    assert r.status_code == 200
+    p = get(c, pid)
+    assert labels(p) == [("외관-1", "표면", "흠")] and p["items"][0]["minor"] == "길이"
+
+
+def test_part_without_drawing_can_have_only_checks_and_be_signed(c):
+    pid = part(c).json["id"]; sign_image(c)
+    assert sign(c, pid).status_code == 400
+    assert put_spec(c, pid, [], [LOOK], "제정").status_code == 200
+    assert sign(c, pid).status_code == 200
+
+
+def test_majors_setting(app, c):
+    base = {"slots": ["작성"], "paper": "A4", "orient": "portrait"}
+    assert c.get("/api/settings").json["majors"] == ["외관", "재질", "기타"]
+    pid, _ = ready(c); put_spec(c, pid, checks=[LOOK])
+    assert c.put("/api/settings", json={**base, "majors": ["포장", "재질"]}).status_code == 200
+    p = get(c, pid)
+    assert p["majors"] == ["포장", "재질", "외관"]             # 이미 쓰는 분류는 설정에서 빼도 남는다
+    assert put_spec(c, pid, checks=[LOOK, {**LOOK, "major": "포장"}]).status_code == 200
+    for bad in (["DIM'S"], ["가", "가"], ["가" * 11], [str(i) for i in range(9)], "x"):
+        assert c.put("/api/settings", json={**base, "majors": bad}).status_code == 400, bad
+    assert c.put("/api/settings", json=base).status_code == 200    # 보내지 않으면 그대로 둔다
+    assert c.get("/api/settings").json["majors"] == ["포장", "재질"]
+
+
+ROWS = [{"grp": "화학성분", "name": "C", "unit": "%", "lower": "0.1", "upper": "0.2"}, {"grp": "기계적 성질", "name": "인장강도", "unit": "MPa", "lower": "500"}]
+
+
+def material(c, **kw):
+    return c.post("/api/materials", json={"name": "시험재질", "spec_no": "규격-1", "rev": "00", "rows": ROWS} | kw)
+
+
+def edit_part(c, pid, **kw):
+    p = get(c, pid)
+    return c.put(f"/api/parts/{pid}", json={k: p[k] for k in ("part_no", "name", "car_model", "drawing_id", "safety", "status", "note", "version")} | kw)
+
+
+def test_material_standard_is_shared_by_parts(app, c):
+    r = material(c); assert r.status_code == 200, r.json
+    mid = r.json["id"]
+    a = part(c, material_id=mid).json["id"]; b = part(c, car_model="CK").json["id"]
+    assert get(c, b)["material"] is None
+    assert edit_part(c, b, material_id=mid).status_code == 200
+    assert "밀시트 기준: (없음) → 시험재질" in get(c, b)["history"][0]["change"]
+    assert edit_part(c, b, note="예전 프로그램").status_code == 200    # material_id를 모르는 v1.0.2가 저장해도 연결은 남는다
+    v = account(app, c, "viewer")
+    for pid in (a, b):
+        m = get(v, pid)["material"]
+        assert (m["name"], m["spec_no"], m["rev"]) == ("시험재질", "규격-1", "00")
+        assert [(x["grp"], x["name"], x["lower"], x["upper"]) for x in m["rows"]] == [("화학성분", "C", "0.1", "0.2"), ("기계적 성질", "인장강도", "500", "")]
+    m = v.get("/api/materials").json[0]
+    assert len(m["parts"]) == 2
+    assert v.post("/api/materials", json={}).status_code == 403
+    assert edit_part(c, b, material_id="").status_code == 200 and get(c, b)["material"] is None
+
+
+def test_material_revision_history_and_signature(c):
+    mid = material(c).json["id"]
+    pid, _ = ready(c); edit_part(c, pid, material_id=mid); sign_image(c); assert sign(c, pid).status_code == 200
+    new = [{**ROWS[0], "upper": "0.25"}, ROWS[1]]
+    d = {"name": "시험재질", "spec_no": "규격-1", "rev": "01", "rows": new, "version": 0}
+    assert c.put(f"/api/materials/{mid}", json=d).status_code == 400                       # 사유 없음
+    assert signed(c, pid)["작성"]
+    assert c.put(f"/api/materials/{mid}", json={**d, "reason": "규격 개정"}).status_code == 200
+    h = c.get("/api/materials").json[0]["history"][0]
+    assert h["reason"] == "규격 개정" and "C 상한: 0.2 → 0.25" in h["change"] and h["author"] == ADMIN["name"]
+    assert signed(c, pid)["작성"] is None                                                  # 기준이 바뀌면 다시 결재
+    assert c.put(f"/api/materials/{mid}", json={**d, "reason": "x"}).status_code == 409
+
+
+def test_bad_material_rejected(c):
+    assert material(c).status_code == 200
+    assert material(c).status_code == 400                                                  # 같은 이름
+    for bad in ({"name": ""}, {"rows": []}, {"rows": [{**ROWS[0], "name": ""}]}, {"rows": [ROWS[0], ROWS[0]]}, {"rows": "x"},
+                {"rows": [{**ROWS[0], "lower": "가"}]}, {"rows": [{**ROWS[0], "lower": "3"}]}, {"rows": [{"grp": "화학성분", "name": "C"}]}):
+        assert material(c, **({"name": "다른재질"} | bad)).status_code == 400, bad
+    assert part(c, material_id=99).status_code == 400
+
+
+def test_categories_work_with_data_made_by_v1_0_2(c, share, tmp_path):
+    import db
+    pid, _ = ready(c)
+    st = db.Store(share, tmp_path / "old"); base, tmp = st.checkout(); con = db.connect(tmp)
+    for t in ("part_material", "material_history", "material_rows", "materials", "checks", "item_minors"):
+        con.execute(f"DROP TABLE {t}")
+    con.commit(); con.close(); st.publish(base, tmp)
+    p = get(c, pid)
+    assert p["checks"] == [] and p["material"] is None and p["items"][0]["minor"] == "" and c.get("/api/materials").json == []
+    assert put_spec(c, pid, checks=[LOOK]).status_code == 200 and material(c).status_code == 200
+
+
+def test_signature_made_by_v1_0_2_stays_valid(c, share, tmp_path):
+    pid, d = ready(c); sign_image(c); sign(c, pid)
+    p = get(c, pid); r = p["drawing"]["revs"][0]
+    assert p["stamp"] == f"{p['version']}.{r['id']}.{r['version']}"

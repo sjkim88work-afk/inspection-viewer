@@ -29,6 +29,11 @@ def wait(ms):
     loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
 
+def words(pdf):
+    """PDF의 글자. 쪽에 따라 글자마다 줄바꿈이 섞여 읽히므로 빈칸을 모두 없앤다."""
+    return "".join("".join(p.get_textpage().get_text_range().split()) for p in pdf)
+
+
 def js(code, until="true", limit=15000):
     """코드를 실행하고 until이 참이 될 때까지 기다린다."""
     w.page.runJavaScript(code + ";0")
@@ -54,6 +59,17 @@ js("document.querySelector('#dlg button.main').click()", "!dlg.open && document.
 js("window.confirm=()=>true;location.hash='#/part/1'", "document.querySelector('[data-sign]')")
 js("document.querySelector('[data-sign]').click()", "document.querySelector('.signs img')?.complete")
 w.grab().save(str(out / "part.png"))
+# 화면에서 규격과 밀시트 기준을 고쳐 저장한다
+js("document.querySelector('#ei').click()", "dlg.open")
+w.grab().save(str(out / "edit.png"))
+js("(()=>{dlg.querySelector('[data-more=\"1\"]').click();const t=dlg.querySelector('tbody[data-major=\"1\"] tr:last-child');t.querySelector('[name=minor]').value='표시';t.querySelector('[name=name]').value='라벨';dlg.querySelector('[name=reason]').value='시험';dlg.querySelector('button.main').click()})()", "!dlg.open && document.querySelector('.spec').innerText.includes('외관-3')")
+js("location.hash='#/materials'", "document.querySelector('[data-m]')")
+w.grab().save(str(out / "materials.png"))
+js("document.querySelector('[data-m]').click()", "dlg.open")
+w.grab().save(str(out / "material.png"))
+js("(()=>{dlg.querySelector('[name=upper]').value='3';dlg.querySelector('[name=reason]').value='시험';dlg.querySelector('button.main').click()})()", "!dlg.open && document.querySelector('.mat .n + .n').innerText === '3'")
+js("location.hash='#/part/1'", "document.querySelector('[data-sign][data-on]')")
+js("document.querySelector('[data-sign][data-on]').click()", "document.querySelector('.signs img')?.complete")
 SIZES = {("A4", "portrait"): (210, 297), ("A4", "landscape"): (297, 210), ("A3", "portrait"): (297, 420), ("A3", "landscape"): (420, 297)}
 for (paper, orient), mm in SIZES.items():
     target = out / f"{paper}-{orient}.pdf"
@@ -70,13 +86,13 @@ for (paper, orient), mm in SIZES.items():
     assert done and done[0], f"{paper} {orient} 저장 실패"
     pdf = pdfium.PdfDocument(target)
     got = tuple(round(v / 72 * 25.4) for v in pdf[0].get_size())
-    text = "".join(p.get_textpage().get_text_range() for p in pdf)
+    text = words(pdf)
     images = sum(1 for p in pdf for o in p.get_objects() if o.type == 3)
     print(paper, orient, "크기", got, "쪽수", len(pdf), "그림", images, flush=True)
     assert got == mm, got
-    for word in ("SAMPLE-10001", "압축", "작성", "검토", "승인", "관리자", "하중"):
+    for word in ("SAMPLE-10001", "압축", "작성", "검토", "승인", "관리자", "하중", "DIM'S", "외관-2", "한도견본과", "재질-1", "예시재질", "인장강도"):
         assert word in text, f"{word} 없음"
-    assert f"1 / {len(pdf)}" in text and "최신 개정" in text, "아래쪽 문구나 쪽 번호가 없음"
+    assert f"1/{len(pdf)}" in text and "최신개정" in text, "아래쪽 문구나 쪽 번호가 없음"
     assert images >= 2, "도면이나 서명이 없음"
 # 항목이 많으면 여러 쪽으로 이어지고 빠지는 줄이 없어야 한다
 js("(async()=>{const p=await api('/api/parts/2');await api('/api/parts/2/items','PUT',{version:p.version,reason:'시험',std_rev:'01',items:Array.from({length:60},(_,i)=>({no:i+1,name:'항목'+(i+1)+'끝',spec:'10',criteria:'긴 판정기준 문장을 넣어 줄이 바뀌는지 봅니다'}))});location.hash='#/part/2'})()", "document.querySelectorAll('.spec tr[data-no]').length === 60")
@@ -89,9 +105,9 @@ for paper, orient in SIZES:
             break
         wait(100)
     pdf = pdfium.PdfDocument(target)
-    text = "".join(p.get_textpage().get_text_range() for p in pdf)
+    text = words(pdf)
     lost = [i for i in range(1, 61) if f"항목{i}끝" not in text]
     print("60항목", paper, orient, len(pdf), "쪽", flush=True)
-    assert done and done[0] and not lost and "개정 이력" in text, (paper, orient, lost)
+    assert done and done[0] and not lost and "개정이력" in text, (paper, orient, lost)
 print("PDF 출력 정상", flush=True)
 os._exit(0)
