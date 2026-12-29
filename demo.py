@@ -8,7 +8,7 @@ BALLOONS = [(1, .60, .10), (2, .47, .50), (3, .57, .56), (4, .67, .62), (5, .90,
 CARS = {"예시차종A": ("56.0", "610", "390", "220", "335", "361", "603", "635"),
         "예시차종B": ("52.0", "646", "376", "210", "505", "537", "823", "861")}
 
-CHECKS = [{"major": "외관", "minor": "표면", "name": "흠, 녹, 찍힘", "spec": "없을 것", "gauge": "육안"},
+CHECKS = [{"major": "외관", "minor": "표면", "name": "흠, 녹, 찍힘", "spec": "없을 것", "gauge": "육안", "supplier": True, "own": True},
           {"major": "외관", "minor": "색상", "name": "도장 색상", "spec": "한도견본과 같을 것", "gauge": "한도견본"},
           {"major": "재질", "minor": "밀시트", "name": "화학성분, 기계적 성질", "spec": "밀시트 기준 만족", "gauge": "밀시트"}]
 # 실제 규격값이 아니다
@@ -51,5 +51,5 @@ def seed(app, store):
         items = [{"no": 1, "name": "총 권수(nt)", "spec": v[0], "gauge": "육안"}]
         items += [{"no": n, "name": f"길이 {t}", "spec": f"{x} ±2", "lower": str(int(x) - 2), "upper": str(int(x) + 2), "gauge": "하이트게이지"} for n, t, x in ((2, "L0", v[1]), (3, "L1", v[2]), (4, "L2", v[3]))]
         items += [{"no": n, "name": f"하중 {t}", "kind": "C", "spec": f"{lo}~{hi}", "lower": lo, "upper": hi, "gauge": "하중시험기"} for n, t, lo, hi in ((5, "F1", v[4], v[5]), (6, "F2", v[6], v[7]))]
-        ok(c.put(f"/api/parts/{pid}/items", json={"items": [{**x, "minor": minor(x["no"])} for x in items], "checks": CHECKS, "version": 0, "reason": "제정", "std_rev": "00"}))
+        ok(c.put(f"/api/parts/{pid}/items", json={"items": [{**x, "minor": minor(x["no"]), "supplier": x["no"] in (2, 5), "own": x["no"] == 5} for x in items], "checks": CHECKS, "version": 0, "reason": "제정", "std_rev": "00"}))
     store.reset_admin()

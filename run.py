@@ -23,7 +23,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMainWindow, Q
 import db
 from core import VERSION, create_app
 
-TITLE = "검사기준서"
+TITLE = "수입검사기준서"
 HOME_URL = QUrl("app://local/")
 HERE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 

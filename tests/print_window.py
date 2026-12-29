@@ -90,7 +90,7 @@ for (paper, orient), mm in SIZES.items():
     images = sum(1 for p in pdf for o in p.get_objects() if o.type == 3)
     print(paper, orient, "크기", got, "쪽수", len(pdf), "그림", images, flush=True)
     assert got == mm, got
-    for word in ("SAMPLE-10001", "압축", "작성", "검토", "승인", "관리자", "하중", "DIM'S", "외관-2", "한도견본과", "재질-1", "예시재질", "인장강도"):
+    for word in ("SAMPLE-10001", "압축", "작성", "검토", "승인", "관리자", "하중", "DIM'S", "외관-2", "한도견본과", "재질-1", "예시재질", "인장강도", "수입검사기준서", "협력사", "당사", "○"):
         assert word in text, f"{word} 없음"
     assert f"1/{len(pdf)}" in text and "최신개정" in text, "아래쪽 문구나 쪽 번호가 없음"
     assert images >= 2, "도면이나 서명이 없음"

@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS signs(
   part_id INTEGER NOT NULL REFERENCES parts(id), slot TEXT NOT NULL, login TEXT NOT NULL, name TEXT NOT NULL,
   folder TEXT NOT NULL, at TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY(part_id, slot));
 CREATE TABLE IF NOT EXISTS item_minors(part_id INTEGER NOT NULL, no INTEGER NOT NULL, minor TEXT NOT NULL, PRIMARY KEY(part_id, no));
+CREATE TABLE IF NOT EXISTS daily(
+  part_id INTEGER NOT NULL, item TEXT NOT NULL, supplier INTEGER NOT NULL, own INTEGER NOT NULL, PRIMARY KEY(part_id, item));
 CREATE TABLE IF NOT EXISTS checks(
   part_id INTEGER NOT NULL REFERENCES parts(id), major TEXT NOT NULL, seq INTEGER NOT NULL, minor TEXT NOT NULL,
   name TEXT NOT NULL, kind TEXT, spec TEXT, lower TEXT, upper TEXT, method TEXT, gauge TEXT, sample TEXT, criteria TEXT,
