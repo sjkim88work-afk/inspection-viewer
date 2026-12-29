@@ -28,6 +28,9 @@ from render import TYPES, render, render_picture
 PART = {"part_no": "품번", "name": "품명", "car_model": "차종", "safety": "안전특성", "status": "상태", "note": "비고"}
 ITEM = {"name": "항목", "kind": "구분", "spec": "규격", "lower": "하한", "upper": "상한", "method": "측정방법",
         "gauge": "측정기", "sample": "샘플수", "criteria": "판정기준"}
+DIMS = "DIM'S"  # 도면 번호를 따라가는 대분류. 나머지 대분류는 checks 표에 둔다
+MATERIAL = {"name": "재질", "spec_no": "적용 규격", "rev": "개정", "note": "비고"}
+MROW = {"grp": "분류", "name": "항목", "unit": "단위", "lower": "하한", "upper": "상한", "note": "기준"}
 ROLES = {"viewer": 1, "editor": 2, "admin": 3}
 
 
@@ -100,15 +103,81 @@ def parse_items(raw):
         it = {k: clean(r.get(k)) for k in ITEM}
         if not it["name"]:
             raise Bad(f"{no}번의 검사 항목 이름이 비어 있습니다.")
-        for k in ("lower", "upper"):
-            it[k] = number(it[k], f"{no}번 {ITEM[k]}")
-        if it["lower"] and it["upper"] and float(it["lower"]) > float(it["upper"]):
-            raise Bad(f"{no}번의 하한이 상한보다 큽니다.")
+        limits(it, f"{no}번")
         m = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*~\s*(-?\d+(?:\.\d+)?)", it["spec"])
         if m and any(it[k] and float(it[k]) != float(s) for k, s in zip(("lower", "upper"), m.groups())):
             raise Bad(f"{no}번의 규격({it['spec']})과 하한·상한이 서로 다릅니다.")
         out[no] = it
     return out
+
+
+def limits(it, label):
+    for k in ("lower", "upper"):
+        it[k] = number(it[k], f"{label} {ITEM[k]}")
+    if it["lower"] and it["upper"] and float(it["lower"]) > float(it["upper"]):
+        raise Bad(f"{label}의 하한이 상한보다 큽니다.")
+
+
+def parse_checks(raw, majors):
+    """도면 번호가 없는 항목(외관, 재질 등)"""
+    if not isinstance(raw, list) or not all(isinstance(i, dict) for i in raw):
+        raise Bad("잘못된 요청입니다.")
+    out = {}
+    for r in raw:
+        major, minor = clean(r.get("major")), clean(r.get("minor"))
+        it = {k: clean(r.get(k)) for k in ITEM}
+        if major not in majors:
+            raise Bad(f"없는 대분류입니다: {major}")
+        if not it["name"]:
+            raise Bad(f"{major}의 검사 항목 이름이 비어 있습니다.")
+        if (major, minor, it["name"]) in out:
+            raise Bad(f"{major}에 '{it['name']}' 항목이 두 번 있습니다.")
+        limits(it, f"{major} '{it['name']}'")
+        out[major, minor, it["name"]] = it
+    return {k: out[k] for m in majors for k in out if k[0] == m}
+
+
+def diff_checks(old, new):
+    out = []
+    for k in [*old, *(k for k in new if k not in old)]:
+        if k not in old:
+            out.append(f"{k[0]} 추가: {k[2]} {new[k]['spec']}".rstrip())
+        elif k not in new:
+            out.append(f"{k[0]} 삭제: {k[2]} {old[k]['spec']}".rstrip())
+        else:
+            out += [f"{k[0]} '{k[2]}' {ITEM[f]}: {old[k][f] or '(없음)'} → {new[k][f] or '(없음)'}" for f in ITEM if old[k][f] != new[k][f]]
+    if not out and list(old) != list(new):
+        out.append("도면 번호가 없는 항목의 순서 변경")
+    return out
+
+
+def parse_material(d):
+    v, raw, out = {k: clean(d.get(k)) for k in MATERIAL}, d.get("rows"), {}
+    v["rev"] = v["rev"] or "00"
+    if not v["name"]:
+        raise Bad("재질 이름을 입력하세요.")
+    if not isinstance(raw, list) or not all(isinstance(r, dict) for r in raw):
+        raise Bad("잘못된 요청입니다.")
+    for r in raw:
+        it = {k: clean(r.get(k)) for k in MROW}
+        if not it["name"]:
+            raise Bad("항목 이름이 비어 있습니다.")
+        limits(it, it["name"])
+        if not (it["lower"] or it["upper"] or it["note"]):
+            raise Bad(f"{it['name']}의 하한, 상한, 기준 중 하나는 입력하세요.")
+        if (it["grp"], it["name"]) in out:
+            raise Bad(f"{it['name']} 항목이 두 번 있습니다.")
+        out[it["grp"], it["name"]] = it
+    if not out:
+        raise Bad("기준 항목을 하나 이상 입력하세요.")
+    return v, out
+
+
+def diff_material(a, old, b, new):
+    out = [f"{MATERIAL[k]}: {a[k] or '(없음)'} → {b[k] or '(없음)'}" for k in MATERIAL if a[k] != b[k]]
+    out += [f"삭제: {k[1]}" for k in old if k not in new] + [f"추가: {k[1]}" for k in new if k not in old]
+    out += [f"{k[1]} {MROW[f]}: {old[k][f] or '(없음)'} → {new[k][f] or '(없음)'}" for k in new if k in old for f in MROW if old[k][f] != new[k][f]]
+    return out or (["항목 순서 변경"] if list(old) != list(new) else [])
 
 
 def diff_items(old, new):
@@ -347,22 +416,33 @@ def create_app(home, folder=None, demo=False):
     def print_conf():
         return {"slots": ["작성", "검토", "승인"], "paper": "A4", "orient": "portrait", **json.loads(setting("print") or "{}")}
 
+    def majors():
+        return json.loads(setting("majors") or '["외관", "재질", "기타"]')
+
+    def names(raw, most, label):
+        if not isinstance(raw, list):
+            raise Bad("잘못된 요청입니다.")
+        out = [clean(s) for s in raw if clean(s)]
+        if len(out) > most or len(set(out)) < len(out) or any(len(s) > 10 for s in out):
+            raise Bad(f"{label} 서로 다른 이름으로 {most}칸까지, 한 칸에 10글자까지 쓸 수 있습니다.")
+        return out
+
     # ── 출력·결재 설정 ──
     @app.get("/api/settings")
     def settings():
         mine = added("SELECT folder FROM signatures WHERE login=?", g.user["login"])
-        return jsonify(**print_conf(), signature=mine[0]["folder"] if mine else None)
+        return jsonify(**print_conf(), majors=majors(), signature=mine[0]["folder"] if mine else None)
 
     @app.put("/api/settings")
     @write
     def settings_save():
         d = body()
-        slots = d.get("slots")
-        if not isinstance(slots, list):
-            raise Bad("잘못된 요청입니다.")
-        slots = [clean(s) for s in slots if clean(s)]
-        if len(slots) > 6 or len(set(slots)) < len(slots) or any(len(s) > 10 for s in slots):
-            raise Bad("결재란은 서로 다른 이름으로 6칸까지, 한 칸에 10글자까지 쓸 수 있습니다.")
+        slots = names(d.get("slots"), 6, "결재란은")
+        if "majors" in d:
+            new = names(d["majors"], 8, "대분류는")
+            if DIMS in new:
+                raise Bad(f"{DIMS}는 항상 있는 대분류라 따로 넣지 않아도 됩니다.")
+            g.con.execute("INSERT OR REPLACE INTO settings VALUES('majors',?)", (json.dumps(new),))
         if d.get("paper") not in ("A4", "A3") or d.get("orient") not in ("portrait", "landscape"):
             raise Bad("용지 크기와 방향을 선택하세요.")
         g.con.execute("INSERT OR REPLACE INTO settings VALUES('print',?)",
@@ -394,6 +474,9 @@ def create_app(home, folder=None, demo=False):
         """결재 도장은 찍을 때의 내용에만 유효하다. 규격·기본정보·도면·번호가 바뀌면 stamp가 달라져 저절로 빠진다."""
         cur = g.con.execute("SELECT id,version FROM revs WHERE drawing_id=? AND is_current=1", (p["drawing_id"],)).fetchone()
         stamp = f"{p['version']}.{cur['id']}.{cur['version']}" if cur else f"{p['version']}"
+        m = added("SELECT m.id,m.version FROM part_material x JOIN materials m ON m.id=x.material_id WHERE x.part_id=?", p["id"])
+        if m:
+            stamp += f".m{m[0]['id']}.{m[0]['version']}"
         done = {s["slot"]: s for s in added("SELECT slot,login,name,folder,at FROM signs WHERE part_id=? AND stamp=?", p["id"], stamp)}
         return stamp, [done.get(s, {"slot": s}) for s in print_conf()["slots"]]
 
@@ -413,9 +496,9 @@ def create_app(home, folder=None, demo=False):
             if not mine:
                 raise Bad(f"{slot['name']}님이 이미 결재했습니다.", 403)
             cur = g.con.execute("SELECT id,balloons_ok FROM revs WHERE drawing_id=? AND is_current=1", (p["drawing_id"],)).fetchone()
-            if not g.con.execute("SELECT 1 FROM items WHERE part_id=?", (pid,)).fetchone():
+            if not g.con.execute("SELECT 1 FROM items WHERE part_id=? UNION ALL SELECT 1 FROM checks WHERE part_id=?", (pid, pid)).fetchone():
                 raise Bad("규격표가 비어 있어 결재할 수 없습니다.")
-            if cur and (p["checked_rev_id"] != cur["id"] or not cur["balloons_ok"]):
+            if cur and g.con.execute("SELECT 1 FROM items WHERE part_id=?", (pid,)).fetchone() and (p["checked_rev_id"] != cur["id"] or not cur["balloons_ok"]):
                 raise Bad("규격표나 도면 번호가 현재 도면 기준으로 확인되지 않아 결재할 수 없습니다.")
             sig = added("SELECT folder FROM signatures WHERE login=?", g.user["login"])
             if not sig:
@@ -626,7 +709,13 @@ def create_app(home, folder=None, demo=False):
     @app.get("/api/parts/<int:pid>")
     def part(pid):
         p = one("SELECT * FROM parts WHERE id=?", pid, missing="검사기준서를 찾을 수 없습니다.")
-        p["items"] = rows("SELECT * FROM items WHERE part_id=? ORDER BY no", pid)
+        minors = {r["no"]: r["minor"] for r in added("SELECT no,minor FROM item_minors WHERE part_id=?", pid)}
+        p["items"] = [{**i, "minor": minors.get(i["no"], "")} for i in rows("SELECT * FROM items WHERE part_id=? ORDER BY no", pid)]
+        p["majors"] = part_majors(pid)
+        p["checks"] = [{**c, "label": f"{c['major']}-{c['seq']}"} for m in p["majors"]
+                       for c in added("SELECT * FROM checks WHERE part_id=? AND major=? ORDER BY seq", pid, m)]
+        mid = material_of(pid)
+        p["material_id"], p["material"] = mid, mid and material_full(one("SELECT * FROM materials WHERE id=?", mid))
         p["history"] = rows("SELECT * FROM history WHERE part_id=? ORDER BY id DESC", pid)
         p["stamp"], p["approvals"] = approval_state(p)
         p["print"] = {k: v for k, v in print_conf().items() if k != "slots"}
@@ -638,6 +727,71 @@ def create_app(home, folder=None, demo=False):
             p["variants"] = rows("""SELECT id,part_no,car_model FROM parts WHERE drawing_id=? AND
                                     (status<>'폐지' OR id=?) ORDER BY car_model,part_no""", d["id"], pid)
         return jsonify(p)
+
+    def part_majors(pid):
+        """설정의 대분류에, 설정에서는 빠졌지만 이 기준서가 이미 쓰는 것을 더한다."""
+        out = majors()
+        return out + [r["major"] for r in added("SELECT DISTINCT major FROM checks WHERE part_id=? ORDER BY major", pid) if r["major"] not in out]
+
+    def material_of(pid):
+        r = added("SELECT material_id FROM part_material WHERE part_id=?", pid)
+        return r[0]["material_id"] if r else None
+
+    def material_full(m):
+        m["rows"] = rows("SELECT grp,name,unit,lower,upper,note FROM material_rows WHERE material_id=? ORDER BY seq", m["id"])
+        return m
+
+    def link_material(pid, mid):
+        g.con.execute("DELETE FROM part_material WHERE part_id=?", (pid,))
+        if mid:
+            g.con.execute("INSERT INTO part_material VALUES(?,?)", (pid, mid))
+
+    # ── 밀시트 기준 (재질별로 한 번 등록해 여러 품번이 함께 쓴다) ──
+    @app.get("/api/materials")
+    def materials():
+        out = added("SELECT * FROM materials ORDER BY name")
+        for m in out:
+            material_full(m)
+            m["history"] = rows("SELECT rev,at,change,reason,author FROM material_history WHERE material_id=? ORDER BY id DESC", m["id"])
+            m["parts"] = rows("""SELECT p.id,p.part_no,p.name,p.car_model FROM part_material x JOIN parts p ON p.id=x.part_id
+                                 WHERE x.material_id=? AND p.status<>'폐지' ORDER BY p.part_no,p.car_model""", m["id"])
+        return jsonify(out)
+
+    def material_write(mid, v, new, change, reason):
+        g.con.execute("DELETE FROM material_rows WHERE material_id=?", (mid,))
+        g.con.executemany("INSERT INTO material_rows VALUES(?,?,?,?,?,?,?,?)", [(mid, n, *r.values()) for n, r in enumerate(new.values(), 1)])
+        g.con.execute("INSERT INTO material_history(material_id,rev,at,change,reason,author) VALUES(?,?,?,?,?,?)",
+                      (mid, v["rev"], datetime.now().strftime("%Y-%m-%d %H:%M"), "\n".join(change), reason, g.user["name"]))
+        g.con.commit()
+
+    @app.post("/api/materials")
+    @write
+    def material_add():
+        v, new = parse_material(body())
+        try:
+            mid = g.con.execute("INSERT INTO materials(name,spec_no,rev,note) VALUES(:name,:spec_no,:rev,:note)", v).lastrowid
+        except sqlite3.IntegrityError:
+            raise Bad("같은 이름의 재질이 이미 있습니다.")
+        material_write(mid, v, new, ["처음 등록"], clean(body().get("reason")) or "제정")
+        return jsonify(id=mid)
+
+    @app.put("/api/materials/<int:mid>")
+    @write
+    def material_edit(mid):
+        d, old = body(), material_full(one("SELECT * FROM materials WHERE id=?", mid))
+        version_ok(d, old)
+        v, new = parse_material(d)
+        change = diff_material(old, {(r["grp"], r["name"]): r for r in old["rows"]}, v, new)
+        if not change:
+            raise Bad("바뀐 내용이 없습니다.")
+        if not clean(d.get("reason")):
+            raise Bad("변경 사유를 입력하세요.")
+        try:
+            g.con.execute("UPDATE materials SET name=:name,spec_no=:spec_no,rev=:rev,note=:note,version=version+1 WHERE id=:id", {**v, "id": mid})
+        except sqlite3.IntegrityError:
+            raise Bad("같은 이름의 재질이 이미 있습니다.")
+        material_write(mid, v, new, change, clean(d.get("reason")))
+        return jsonify(ok=True)
 
     def part_values():
         d = body()
@@ -656,6 +810,7 @@ def create_app(home, folder=None, demo=False):
             cur = g.con.execute(f"INSERT INTO parts({','.join(v)}) VALUES({','.join('?' * len(v))})", tuple(v.values()))
         except sqlite3.IntegrityError:
             raise Bad("같은 품번·차종의 기준서가 이미 있습니다.")
+        link_material(cur.lastrowid, ref("materials", body().get("material_id"), "밀시트 기준"))
         g.con.commit()
         return jsonify(id=cur.lastrowid)
 
@@ -671,6 +826,12 @@ def create_app(home, folder=None, demo=False):
             a, b = (one("SELECT drawing_no FROM drawings WHERE id=?", i)["drawing_no"] if i else "(없음)"
                     for i in (old["drawing_id"], v["drawing_id"]))
             change.append(f"도면: {a} → {b}")
+        if "material_id" in body():  # v1.0.2 프로그램은 이 값을 보내지 않는다
+            was, now = material_of(pid), ref("materials", body()["material_id"], "밀시트 기준")
+            if was != now:
+                a, b = (one("SELECT name FROM materials WHERE id=?", i)["name"] if i else "(없음)" for i in (was, now))
+                change.append(f"밀시트 기준: {a} → {b}")
+                link_material(pid, now)
         try:
             g.con.execute(f"UPDATE parts SET version=version+1,{','.join(k + '=?' for k in v)} WHERE id=?", (*v.values(), pid))
         except sqlite3.IntegrityError:
@@ -690,8 +851,21 @@ def create_app(home, folder=None, demo=False):
         version_ok(d, p)
         old = {r["no"]: {k: r[k] for k in ITEM} for r in rows("SELECT * FROM items WHERE part_id=?", pid)}
         change = diff_items(old, new)
+        # v1.0.2 프로그램은 소분류와 도면 번호 없는 항목을 보내지 않는다. 그때는 있던 것을 그대로 둔다
+        minors = {r["no"]: r["minor"] for r in rows("SELECT no,minor FROM item_minors WHERE part_id=?", pid)}
+        for r in d["items"]:
+            no = int(r["no"])
+            if "minor" in r and clean(r["minor"]) != minors.get(no, ""):
+                if no in old:
+                    change.append(f"{no}번 소분류: {minors.get(no) or '(없음)'} → {clean(r['minor']) or '(없음)'}")
+                minors[no] = clean(r["minor"])
+        had = {(r["major"], r["minor"], r["name"]): {k: r[k] for k in ITEM} for r in rows("SELECT * FROM checks WHERE part_id=? ORDER BY major,seq", pid)}
+        order = part_majors(pid)
+        had = {k: had[k] for m in order for k in had if k[0] == m}
+        checks = parse_checks(d["checks"], order) if "checks" in d else had
+        change += diff_checks(had, checks)
         reason, std_rev = clean(d.get("reason")), clean(d.get("std_rev")) or p["std_rev"] or "00"
-        if change and old and not reason:
+        if change and (old or had) and not reason:
             raise Bad("변경 사유를 입력하세요.")
         cur = g.con.execute("SELECT id,rev FROM revs WHERE drawing_id=? AND is_current=1", (p["drawing_id"],)).fetchone()
         if not change:
@@ -701,6 +875,14 @@ def create_app(home, folder=None, demo=False):
         g.con.execute("DELETE FROM items WHERE part_id=?", (pid,))
         g.con.executemany(f"INSERT INTO items(part_id,no,{','.join(ITEM)}) VALUES(?,?,{','.join('?' * len(ITEM))})",
                           [(pid, no, *it.values()) for no, it in new.items()])
+        g.con.execute("DELETE FROM item_minors WHERE part_id=?", (pid,))
+        g.con.executemany("INSERT INTO item_minors VALUES(?,?,?)", [(pid, no, minors[no]) for no in new if minors.get(no)])
+        g.con.execute("DELETE FROM checks WHERE part_id=?", (pid,))
+        seq = {}
+        for (major, minor, _), it in checks.items():
+            seq[major] = seq.get(major, 0) + 1
+            g.con.execute(f"INSERT INTO checks(part_id,major,seq,minor,{','.join(ITEM)}) VALUES(?,?,?,?,{','.join('?' * len(ITEM))})",
+                          (pid, major, seq[major], minor, *it.values()))
         g.con.execute("UPDATE parts SET version=version+1,std_rev=?,author=?,approver=?,checked_rev_id=? WHERE id=?",
                       (std_rev, author, approver, cur["id"] if cur else None, pid))
         add_history(pid, std_rev, "\n".join(change), reason, author, approver)

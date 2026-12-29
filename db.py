@@ -55,13 +55,30 @@ CREATE TABLE IF NOT EXISTS history(
   id INTEGER PRIMARY KEY, part_id INTEGER NOT NULL REFERENCES parts(id), std_rev TEXT, at TEXT NOT NULL,
   change TEXT NOT NULL, reason TEXT DEFAULT '', author TEXT DEFAULT '', approver TEXT DEFAULT '');
 """
-# v1.0.0 뒤에 더한 표. 예전 데이터에는 없으므로 저장할 때마다 없으면 만든다
+# v1.0.0 뒤에 더한 표. 예전 데이터에는 없으므로 저장할 때마다 없으면 만든다.
+# 예전 프로그램이 저장해도 지워지지 않도록 기존 표에 칸을 더하지 않고 표를 따로 둔다
 ADDED = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS signatures(login TEXT PRIMARY KEY, folder TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS signs(
   part_id INTEGER NOT NULL REFERENCES parts(id), slot TEXT NOT NULL, login TEXT NOT NULL, name TEXT NOT NULL,
   folder TEXT NOT NULL, at TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY(part_id, slot));
+CREATE TABLE IF NOT EXISTS item_minors(part_id INTEGER NOT NULL, no INTEGER NOT NULL, minor TEXT NOT NULL, PRIMARY KEY(part_id, no));
+CREATE TABLE IF NOT EXISTS checks(
+  part_id INTEGER NOT NULL REFERENCES parts(id), major TEXT NOT NULL, seq INTEGER NOT NULL, minor TEXT NOT NULL,
+  name TEXT NOT NULL, kind TEXT, spec TEXT, lower TEXT, upper TEXT, method TEXT, gauge TEXT, sample TEXT, criteria TEXT,
+  PRIMARY KEY(part_id, major, seq));
+CREATE TABLE IF NOT EXISTS materials(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, spec_no TEXT NOT NULL, rev TEXT NOT NULL, note TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS material_rows(
+  material_id INTEGER NOT NULL REFERENCES materials(id), seq INTEGER NOT NULL, grp TEXT NOT NULL, name TEXT NOT NULL,
+  unit TEXT NOT NULL, lower TEXT NOT NULL, upper TEXT NOT NULL, note TEXT NOT NULL, PRIMARY KEY(material_id, seq));
+CREATE TABLE IF NOT EXISTS material_history(
+  id INTEGER PRIMARY KEY, material_id INTEGER NOT NULL REFERENCES materials(id), rev TEXT NOT NULL, at TEXT NOT NULL,
+  change TEXT NOT NULL, reason TEXT NOT NULL, author TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS part_material(
+  part_id INTEGER PRIMARY KEY REFERENCES parts(id), material_id INTEGER NOT NULL REFERENCES materials(id));
 """
 
 
