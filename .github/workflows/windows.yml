@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 concurrency:
@@ -37,4 +38,26 @@ jobs:
           name: InspectionViewer-windows
           path: ${{ runner.temp }}/build/dist/InspectionViewer
           if-no-files-found: error
-          retention-days: 5  # 비공개 저장소의 무료 보관 용량(500MB)을 넘지 않게 짧게 둔다
+          retention-days: 5  # 시험용. 배포용은 릴리스에 계속 남는다
+
+  # v1.0.0 같은 태그를 올리면 위에서 시험하고 만든 파일을 그대로 릴리스에 등록한다
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: InspectionViewer-windows
+          path: dist/InspectionViewer
+      - name: 릴리스 등록
+        run: |
+          python3 -c "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', 'dist', 'InspectionViewer')" "InspectionViewer-windows-$TAG"
+          gh release create "$TAG" "InspectionViewer-windows-$TAG.zip" --verify-tag --title "검사기준서 $TAG" --notes-file 릴리스_안내.md
