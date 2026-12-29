@@ -1,4 +1,4 @@
-"""실제 창에서 디스크의 PDF를 파일 선택으로 골라 도면으로 등록해 본다: python tests/upload_window.py <쪽수> <대략 MB>
+"""실제 창에서 디스크의 도면을 파일 선택으로 골라 도면으로 등록해 본다: python tests/upload_window.py <쪽수> <대략 MB> [pdf|tif]
 창이 멈추는지(화면 스레드가 얼마나 오래 막히는지)와 등록이 끝나는지 확인한다."""
 import faulthandler
 import os
@@ -18,6 +18,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 PAGES, MB, LIMIT = int(sys.argv[1]), float(sys.argv[2]), 40
+KIND = sys.argv[3] if len(sys.argv) > 3 else "pdf"
 faulthandler.dump_traceback_later(25, exit=True)  # 완전히 멈추면 멈춘 위치를 찍고 끝낸다
 t0 = time.monotonic()
 
@@ -48,9 +49,11 @@ T = Path(tmp.name)
 (T / "net").mkdir()
 side = max(200, int((MB * 1e6 / PAGES / 1.5) ** .5))
 im = Image.frombytes("RGB", (side, side), os.urandom(side * side * 3))
-pdf = T / "시험 도면.pdf"
-im.save(pdf, "PDF", save_all=True, append_images=[im] * (PAGES - 1), quality=90, resolution=side / 16)
-log(f"PDF {pdf.stat().st_size / 1e6:.1f}MB {PAGES}쪽")
+pdf = T / f"시험 도면.{KIND}"
+kw = {"quality": 90, "resolution": side / 16} if KIND == "pdf" else {"compression": "group4"}
+im = im if KIND == "pdf" else im.convert("1")
+im.save(pdf, "PDF" if KIND == "pdf" else "TIFF", save_all=True, append_images=[im] * (PAGES - 1), **kw)
+log(f"{KIND.upper()} {pdf.stat().st_size / 1e6:.1f}MB {PAGES}쪽")
 
 store = db.Store.create(T / "net", T / "s")
 app = create_app(T / "s", store.root)

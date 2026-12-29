@@ -31,12 +31,13 @@ jobs:
         run: python -m pip install -r requirements.txt pyinstaller pytest
       - name: 테스트
         run: python -m pytest -q
-      - name: 실제 창에서 PDF 등록 (작은 것, 보통, 큰 것)
+      - name: 실제 창에서 도면 등록 (PDF 작은 것·보통·큰 것, 여러 쪽 TIF)
         shell: bash
         run: |
           python tests/upload_window.py 1 0.2
           python tests/upload_window.py 2 8
           python tests/upload_window.py 10 40
+          python tests/upload_window.py 3 20 tif
       - name: 실행파일 만들기 (실행 확인 포함)
         run: python build.py "$env:RUNNER_TEMP\build"
       - uses: actions/upload-artifact@v4

@@ -282,7 +282,7 @@ async function balloonPage(rid, my) {
 }
 
 // ── 도면 ──
-const revFields = `<div class="two">${inp("리비전", "rev", "", "required")}${inp("개정일", "rev_date", "", 'type="date"')}</div>${inp("개정 내용", "note")}<label>도면 파일 (PDF, PNG, JPG)<input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg" required></label>`;
+const revFields = `<div class="two">${inp("리비전", "rev", "", "required")}${inp("개정일", "rev_date", "", 'type="date"')}</div>${inp("개정 내용", "note")}<label>도면 파일 (PDF, TIF, PNG, JPG)<input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff" required></label>`;
 async function drawingsPage(my) {
   const ds = await api("/api/drawings"); if (my !== seq) return;
   main.innerHTML = `<div class="page"><div class="tools"><input type="search" id="df" placeholder="도면번호, 품번, 품명 검색" aria-label="도면 검색" style="max-width:320px"><select id="dc" aria-label="차종">${opt([["", "모든 차종"], ...[...new Set(ds.flatMap(d => d.parts.map(p => p.car_model)))].filter(Boolean).sort()])}</select><span class="gap"></span>${me.edit ? `<button id="nd" class="main">도면 등록</button>` : ""}</div>

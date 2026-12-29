@@ -581,7 +581,7 @@ def create_app(home, folder=None, demo=False):
         filename = clean(f.filename).replace("\\", "/").split("/")[-1]
         ext = Path(filename).suffix.lower()
         if ext not in TYPES:
-            raise Bad("PDF, PNG, JPG 도면만 등록할 수 있습니다.")
+            raise Bad("PDF, TIF, PNG, JPG 도면만 등록할 수 있습니다.")
         prev = g.con.execute("SELECT id FROM revs WHERE drawing_id=? AND is_current=1", (did,)).fetchone()
         if g.con.execute("SELECT 1 FROM revs WHERE drawing_id=? AND rev=?", (did, rev)).fetchone():
             raise Bad(f"Rev {rev}은(는) 이미 등록되어 있습니다.")
