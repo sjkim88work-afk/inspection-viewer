@@ -37,6 +37,17 @@ def _pdf(src, outdir):
             pdf.close()
 
 
+def render_logo(f, out: Path) -> None:
+    """회사 로고를 투명 배경을 살려 PNG로 저장한다."""
+    try:
+        with Image.open(f, formats=("PNG", "JPEG")) as im:
+            im = ImageOps.exif_transpose(im).convert("RGBA")
+            im.thumbnail((1200, 400))
+            im.save(out)
+    except Exception as e:
+        raise ValueError("로고를 열 수 없습니다. PNG나 JPG 파일을 선택하세요.") from e
+
+
 def _image(src, outdir):
     # 경로로 열면 Pillow가 회전 정보가 있는 압축 안 된 TIF를 깨뜨려 읽으므로 파일 객체로 연다
     with open(src, "rb") as f, Image.open(f, formats=("PNG", "JPEG", "TIFF")) as im:

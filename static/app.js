@@ -39,12 +39,24 @@ function form(title, html, save, { wide, submit = "저장" } = {}) {
 const vals = f => Object.fromEntries(new FormData(f));
 
 const ROLE = { viewer: "보기", editor: "등록·개정", admin: "관리자" };
+const logoImg = c => me.logo ? `<img class="${c}" src="/logo/${me.logo}.png" alt="회사 로고">` : "";
+// 로고가 없으면 관리자에게만 로고 자리를 보여준다
+function paintLogo() { const b = $("#logo"); b.hidden = !me.logo && !me.boss; b.disabled = !me.boss; b.className = me.logo ? "" : "vacant"; b.title = me.boss ? "회사 로고 바꾸기" : ""; b.innerHTML = logoImg("") || "회사 로고 넣기"; }
+function editLogo() {
+  const f = form("회사 로고", `<div class="logobox">${logoImg("") || `<span class="sub">아직 로고가 없습니다</span>`}</div>
+    <label>로고 파일 (PNG, JPG)<input type="file" name="file" accept=".png,.jpg,.jpeg" required></label>
+    <p class="sub" style="margin:0">화면 위쪽, 로그인 화면, 검사기준서 인쇄물, 넘버링 도면 PDF에 나옵니다. 배경이 투명하거나 흰색인 가로형 로고가 잘 맞습니다.</p>${me.logo ? `<div><button type="button" class="danger" id="nologo">로고 빼기</button></div>` : ""}`,
+    async f => { await api("/api/logo", "PUT", new FormData(f)); toast("로고를 저장했습니다"); await start(); });
+  if (me.logo) $("#nologo", f).onclick = async () => { if (!confirm("회사 로고를 뺄까요?")) return; try { await api("/api/logo", "DELETE"); dlg.close(); await start(); } catch (e) { $(".err", f).textContent = e.message; } };
+}
+$("#logo").onclick = editLogo;
 function paintTop() {
   const u = me.user, ready = !!u && !u.must_change;
   me.edit = ready && u.role !== "viewer"; me.boss = ready && u.role === "admin";
   $("nav").hidden = !ready; $("[data-nav=users]").hidden = !me.boss;
   $("#who").innerHTML = u ? `${esc(u.name)} <small>${ROLE[u.role]}</small>` : "";
   $("#logout").hidden = !u; $("#mypw").hidden = !me.edit; $("#demo").hidden = !me.demo;
+  paintLogo();
 }
 $("#logout").onclick = async () => { if (!leave()) return; try { await api("/api/logout", "POST"); await start(); } catch (e) { toast(e.message); } };
 const pwInputs = first => `<label>${first ? "비밀번호" : "새 비밀번호"} (8자 이상)<input type="password" name="new" required minlength="8" autocomplete="new-password"></label><label>한 번 더<input type="password" name="again" required autocomplete="new-password"></label>`;
@@ -54,7 +66,7 @@ $("#mypw").onclick = () => form("비밀번호 변경", `<label>지금 비밀번�
 
 // 로그인 전 화면 하나를 그린다
 function gate(title, text, html, submit, go, extra = "") {
-  main.innerHTML = `<div class="page"><div class="card gate"><h1>${title}</h1><p class="sub">${text}</p><form>${html}<p class="err" role="alert"></p><button class="main">${submit}</button></form>${extra}</div></div>`;
+  main.innerHTML = `<div class="page"><div class="card gate">${logoImg("gatelogo")}<h1>${title}</h1><p class="sub">${text}</p><form>${html}<p class="err" role="alert"></p><button class="main">${submit}</button></form>${extra}</div></div>`;
   const f = $("form", main); $("input", f).focus();
   f.onsubmit = async e => { e.preventDefault(); const b = $("button.main", f); b.disabled = true; $(".err", f).textContent = "";
     try { await go(vals(f)); } catch (x) { $(".err", f).textContent = x.message; } finally { b.disabled = false; } };
@@ -100,6 +112,7 @@ async function poll() {
     if (JSON.stringify(s.user) !== JSON.stringify(me.user)) { if (!dirty && !dlg.open) await start(); return; }
     if (s.version === me.version || !me.user || dlg.open || location.hash.startsWith("#/balloons")) return;
     me.version = s.version;
+    if (s.logo !== me.logo) { me.logo = s.logo; paintLogo(); }
     const f = $("#df"), q = f?.value, car = $("#dc")?.value, box = $(".page"), top = box?.scrollTop;
     if ($(".split")) { await list(); const id = +location.hash.split("/")[2]; if (id && !dlg.open) { const p = await api(`/api/parts/${id}`); if (JSON.stringify(p) !== painted && +location.hash.split("/")[2] === id) { paintPart(p); toast("다른 사람이 수정한 내용을 반영했습니다"); } } }
     else { await route(); if (f) { const n = $("#df"); n.value = q; $("#dc").value = car; if ($("#dc").selectedIndex < 0) $("#dc").value = ""; n.oninput(); } if ($(".page")) $(".page").scrollTop = top; }
@@ -193,7 +206,7 @@ function paintPart(p, revId) {
   if (rev && !rev.balloons_ok) warns.push(["", "도면 번호가 이전 리비전에서 복사된 상태입니다. 위치를 확인해야 합니다."]);
   if (extra.length && p.items.length) warns.push(["", `도면에는 있지만 규격표에 없는 번호: ${extra.join(", ")}`]);
   const used = COLS.filter(([k]) => ["name", "spec", "lower", "upper", "gauge"].includes(k) || p.items.some(i => i[k]));
-  doc.innerHTML = `
+  doc.innerHTML = `${logoImg("ponly printlogo")}
   <div class="card"><div class="head"><h1>${esc(p.name)} <span class="sub">${esc(p.car_model)}</span></h1><div class="acts">
     ${me.edit ? `<button id="ep">기본정보 수정</button><button id="ei">규격 수정</button>` : ""}<button id="pr" class="main">인쇄</button></div></div>
    <dl class="meta"><div><dt>품번</dt><dd>${esc(p.part_no)}</dd></div><div><dt>도면번호</dt><dd>${esc(d?.drawing_no || "-")}</dd></div>
@@ -330,7 +343,7 @@ async function numberedPage(rid, num, my) {
 async function usersPage(my) {
   if (!me.boss) { main.innerHTML = `<p class="empty">관리자만 볼 수 있습니다.</p>`; return; }
   const us = await api("/api/users"); if (my !== seq) return;
-  main.innerHTML = `<div class="page"><div class="tools"><span class="sub">보기: 조회·인쇄만 · 등록·개정: 기준서·도면 수정 · 관리자: 계정 관리까지</span><span class="gap"></span><button id="nu" class="main">계정 만들기</button></div>
+  main.innerHTML = `<div class="page"><div class="tools"><span class="sub">보기: 조회·인쇄만 · 등록·개정: 기준서·도면 수정 · 관리자: 계정 관리까지</span><span class="gap"></span><button id="el">회사 로고</button><button id="nu" class="main">계정 만들기</button></div>
    <div class="card tw"><table><thead><tr><th>이름</th><th>아이디</th><th>권한</th><th>상태</th><th></th></tr></thead><tbody>${us.map(u => `<tr><td><b>${esc(u.name)}</b></td><td>${esc(u.login)}</td><td>${ROLE[u.role]}</td><td>${u.active ? u.must_change ? "첫 로그인 전" : "사용" : `<span class="sub">중지</span>`}</td><td><button data-u="${u.id}">수정</button></td></tr>`).join("")}</tbody></table></div></div>`;
   const edit = (u = {}) => form(u.id ? `계정 수정: ${u.login}` : "계정 만들기", `${u.id ? "" : inp("아이디", "login", "", 'required autocomplete="off"')}${inp("이름", "name", u.name, "required")}
     <label>권한<select name="role">${opt(Object.entries(ROLE), u.role || "viewer")}</select></label>
@@ -338,6 +351,6 @@ async function usersPage(my) {
     <p class="sub" style="margin:0">등록·개정과 관리자 계정은 첫 로그인 때 본인이 비밀번호를 바꿉니다. 보기 계정은 여러 명이 함께 쓸 수 있습니다.</p>
     ${u.id ? `<label class="check"><input type="checkbox" name="active" value="1" ${u.active ? "checked" : ""}>사용 (끄면 바로 로그아웃됩니다)</label>` : ""}`,
     async f => { await api(u.id ? `/api/users/${u.id}` : "/api/users", u.id ? "PUT" : "POST", { ...vals(f), version: u.version }); toast("저장했습니다"); await start(); });
-  $("#nu").onclick = () => edit(); $$("[data-u]").forEach(b => b.onclick = () => edit(us.find(u => u.id === +b.dataset.u)));
+  $("#el").onclick = editLogo; $("#nu").onclick = () => edit(); $$("[data-u]").forEach(b => b.onclick = () => edit(us.find(u => u.id === +b.dataset.u)));
 }
 start().catch(e => main.innerHTML = `<p class="empty">${esc(e.message)}</p>`);

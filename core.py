@@ -23,7 +23,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import db
 from db import Conflict, NotConnected, Store
 from numbered import make_pdf
-from render import TYPES, render
+from render import TYPES, render, render_logo
 
 PART = {"part_no": "품번", "name": "품명", "car_model": "차종", "safety": "안전특성", "status": "상태", "note": "비고"}
 ITEM = {"name": "항목", "kind": "구분", "spec": "규격", "lower": "하한", "upper": "상한", "method": "측정방법",
@@ -275,7 +275,7 @@ def create_app(home, folder=None, demo=False):
             origin = request.headers.get("Origin")
             if origin and urlsplit(origin).netloc != request.host:
                 raise Bad("다른 사이트에서 온 요청은 처리하지 않습니다.", 403)
-        if request.path in ("/", "/api/state", "/api/connect", "/api/logout") or request.path.startswith("/static/"):
+        if request.path in ("/", "/api/state", "/api/connect", "/api/logout") or request.path.startswith(("/static/", "/logo/")):
             return
         g.con = store().open()
         if request.path in ("/api/setup", "/api/login"):
@@ -287,7 +287,7 @@ def create_app(home, folder=None, demo=False):
             need = 2   # 보기 계정은 여럿이 함께 쓸 수 있어 관리자만 바꾼다
         elif g.user["must_change"]:
             raise Bad("먼저 비밀번호를 바꿔야 합니다.", 403)
-        elif request.path.startswith("/api/users"):
+        elif request.path.startswith(("/api/users", "/api/logo")):
             need = 3
         elif request.method not in ("GET", "HEAD") or request.path.startswith("/files/"):
             need = 2
@@ -327,15 +327,57 @@ def create_app(home, folder=None, demo=False):
         return send_file(Path(__file__).parent / "static" / "index.html")
 
     # ── 연결·로그인 ──
+    def logo_folder():
+        try:
+            r = g.con.execute("SELECT value FROM settings WHERE key='logo'").fetchone()
+        except sqlite3.OperationalError:  # v1.0.0에서 만든 데이터에는 이 표가 없다. 로고를 넣을 때 만든다
+            return None
+        return r and r["value"]
+
+    @app.get("/logo/<folder>.png")
+    def logo(folder):
+        """로그인 화면에도 보여야 하므로 로그인 없이 열리지만, 지금 쓰는 로고만 내준다."""
+        g.con = store().open()
+        if folder != logo_folder():
+            abort(404)
+        return send_file(local_copy(folder, "logo.png"), max_age=86400)
+
+    @app.put("/api/logo")
+    @write
+    def logo_set():
+        f = request.files.get("file")
+        if not f or not f.filename:
+            raise Bad("로고 파일을 선택하세요. PNG나 JPG를 쓸 수 있습니다.")
+        if "made" not in g:  # 충돌로 다시 실행될 때는 이미 올린 파일을 그대로 쓴다
+            dest = store().root / "drawings" / uuid.uuid4().hex
+            dest.mkdir()
+            g.made = (dest, 0)
+            try:
+                render_logo(f.stream, dest / "logo.png")
+            except ValueError as e:
+                raise Bad(str(e))
+        g.con.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        g.con.execute("INSERT OR REPLACE INTO settings VALUES('logo',?)", (g.made[0].name,))
+        g.con.commit()
+        return jsonify(ok=True)
+
+    @app.delete("/api/logo")
+    @write
+    def logo_delete():
+        g.con.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        g.con.execute("DELETE FROM settings WHERE key='logo'")
+        g.con.commit()
+        return jsonify(ok=True)
+
     @app.get("/api/state")
     def state():
         out = dict(demo=demo, path=link["path"], connected=False,
-                   user=None, needs_setup=False, version=None)
+                   user=None, needs_setup=False, version=None, logo=None)
         try:
             out["version"] = f"{store().id}-{store().number()}"
             g.con = store().open()
             u = load_user()
-            out.update(connected=True, needs_setup=not has_admin(),
+            out.update(connected=True, needs_setup=not has_admin(), logo=logo_folder(),
                        user=u and {k: u[k] for k in ("login", "name", "role", "must_change")})
         except NotConnected:
             pass
@@ -734,7 +776,8 @@ def create_app(home, folder=None, demo=False):
         name = f"{n['drawing_no']} Rev {n['rev']}-{num:02d}"
         old = "" if n["is_current"] and n["latest"] else "[구버전] "
         stamp = f"{old}넘버링 도면 {name}   {n['at']} {n['author']}   출력 {datetime.now():%Y-%m-%d %H:%M}"
-        pdf = make_pdf([local_copy(n["folder"], f"{i}.png") for i in range(1, n["pages"] + 1)], n["balloons"], stamp, describe(n["parts"]), name)
+        pdf = make_pdf([local_copy(n["folder"], f"{i}.png") for i in range(1, n["pages"] + 1)], n["balloons"], stamp, describe(n["parts"]), name,
+                       logo_folder() and local_copy(logo_folder(), "logo.png"))
         return send_file(io.BytesIO(pdf), mimetype="application/pdf", as_attachment=True,
                          download_name=re.sub(r'[\\/:*?"<>|]', "_", name) + " 넘버링.pdf")
 

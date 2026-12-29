@@ -576,3 +576,73 @@ def test_too_many_or_broken_tif_rejected(c, share):
     cut = tif(Image.effect_noise((600, 600), 90)).getvalue()[:5000]
     assert drawing(c, file=io.BytesIO(cut), name="a.tif").status_code == 400
     assert list((share / "drawings").iterdir()) == []
+
+
+# ── 회사 로고 ──
+def logo_file(size=(2400, 600), mode="RGBA", fmt="PNG"):
+    b = io.BytesIO(); Image.new(mode, size, (0, 60, 200, 255)[:len(mode)]).save(b, fmt); b.seek(0)
+    return b
+
+
+def put_logo(c, f=None, name="로고.png"):
+    return c.put("/api/logo", data={"file": (f or logo_file(), name)})
+
+
+def test_logo_is_shared_and_visible_before_login(app, c):
+    state = lambda x: x.get("/api/state").json["logo"]
+    assert state(c) is None
+    assert put_logo(c).status_code == 200
+    guest = app.test_client()
+    url = f"/logo/{state(guest)}.png"
+    im = Image.open(io.BytesIO(guest.get(url).data))
+    assert im.size == (1200, 300) and im.mode == "RGBA"
+    assert put_logo(c, logo_file((100, 50), "RGB", "JPEG"), "a.jpg").status_code == 200
+    assert guest.get(url).status_code == 404            # 예전 로고 주소
+    assert c.delete("/api/logo").status_code == 200
+    assert state(guest) is None
+
+
+def test_logo_route_does_not_expose_drawings(app, c):
+    drawing(c); put_logo(c)
+    folder = c.get("/api/drawings").json[0]["revs"][0]["folder"]
+    assert app.test_client().get(f"/logo/{folder}.png").status_code == 404
+
+
+def test_only_admin_changes_logo(app, c):
+    e = account(app, c, "editor")
+    assert put_logo(e).status_code == 403
+    assert e.delete("/api/logo").status_code == 403
+
+
+def test_bad_logo_rejected_and_old_kept(c, share):
+    put_logo(c); before = c.get("/api/state").json["logo"]; n = len(list((share / "drawings").iterdir()))
+    for f, name in ((io.BytesIO(b"x"), "a.png"), (io.BytesIO(b"<svg/>"), "a.svg")):
+        r = put_logo(c, f, name)
+        assert r.status_code == 400 and "PNG" in r.json["error"]
+    assert c.put("/api/logo", data={}).status_code == 400
+    assert c.get("/api/state").json["logo"] == before
+    assert len(list((share / "drawings").iterdir())) == n
+
+
+def test_logo_works_with_data_made_by_v1_0_0(app, c, share, tmp_path):
+    import db
+    st = db.Store(share, tmp_path / "old"); base, tmp = st.checkout()
+    con = db.connect(tmp); con.execute("DROP TABLE settings"); con.commit(); con.close(); st.publish(base, tmp)
+    assert c.get("/api/state").json["logo"] is None
+    assert c.get("/api/state").json["connected"] is True
+    rid = drawing(c).json["rev_id"]; number(c, rid, [B1], 0)
+    assert c.get(f"/numbered/{rid}/0.pdf").status_code == 200
+    assert put_logo(c).status_code == 200
+    assert c.get("/api/state").json["logo"]
+
+
+def test_logo_on_numbered_pdf(c):
+    import pypdfium2 as pdfium
+    rid = drawing(c, file=img(size=(1600, 1200))).json["rev_id"]; number(c, rid, [B1], 0)
+    def corner():
+        im = pdfium.PdfDocument(c.get(f"/numbered/{rid}/0.pdf").data)[0].render(scale=1).to_pil().convert("RGB")
+        px = im.crop((int(im.width * .8), int(im.height * .96), im.width, im.height)).get_flattened_data()
+        return sum(p[2] > 150 and p[0] < 60 for p in px)
+    assert corner() == 0
+    put_logo(c)
+    assert corner() > 50
