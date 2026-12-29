@@ -195,14 +195,14 @@ function setupZoom(root) {
 }
 const COLS = [["name", "항목"], ["kind", "구분"], ["spec", "규격"], ["lower", "하한"], ["upper", "상한"], ["method", "측정방법"], ["gauge", "측정기"], ["sample", "샘플수"], ["criteria", "판정기준"]];
 
-const DIMS = "DIM'S";
+const DIMS = "DIM'S", DAILY = [["supplier", "협력사"], ["own", "당사"]];
 // 규격표. 대분류별로 묶고 DIM'S만 도면 번호를 따라간다. on: 도면에 찍힌 번호(화면에서만 쓴다)
 function specTable(p, cls, on) {
-  const all = [...p.items, ...p.checks], minor = all.some(i => i.minor);
-  const used = COLS.filter(([k]) => ["name", "spec", "lower", "upper", "gauge"].includes(k) || all.some(i => i[k])), span = used.length + 1 + minor;
-  const row = i => `<tr ${i.no ? `data-no="${i.no}" tabindex="0"` : ""}><td>${i.no ? `<span class="no">${i.no}</span>` : `<span class="label">${esc(i.label)}</span>`}${on && i.no && !on.has(i.no) ? `<br><span class="miss">도면에 번호 없음</span>` : ""}</td>${minor ? `<td>${esc(i.minor)}</td>` : ""}${used.map(([k]) => `<td class="${k === "lower" || k === "upper" ? "n" : ""}">${esc(i[k])}</td>`).join("")}</tr>`;
+  const all = [...p.items, ...p.checks], minor = all.some(i => i.minor), daily = all.some(i => i.supplier || i.own);
+  const used = COLS.filter(([k]) => ["name", "spec", "lower", "upper", "gauge"].includes(k) || all.some(i => i[k])), span = used.length + 1 + minor + daily * 2;
+  const row = i => `<tr ${i.no ? `data-no="${i.no}" tabindex="0"` : ""}><td>${i.no ? `<span class="no">${i.no}</span>` : `<span class="label">${esc(i.label)}</span>`}${on && i.no && !on.has(i.no) ? `<br><span class="miss">도면에 번호 없음</span>` : ""}</td>${minor ? `<td>${esc(i.minor)}</td>` : ""}${used.map(([k]) => `<td class="${k === "lower" || k === "upper" ? "n" : ""}">${esc(i[k])}</td>`).join("")}${daily ? DAILY.map(([k]) => `<td class="yes">${i[k] ? "○" : ""}</td>`).join("") : ""}</tr>`;
   const groups = [[DIMS, p.items], ...p.majors.map(m => [m, p.checks.filter(c => c.major === m)])].filter(g => g[1].length);
-  return `<table class="${cls}"><thead><tr><th>No</th>${minor ? "<th>소분류</th>" : ""}${used.map(c => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>${groups.map(([m, list]) => `<tr class="major"><th colspan="${span}">${esc(m)}</th></tr>${list.map(row).join("")}`).join("") || `<tr><td colspan="${span}" class="empty">등록된 검사 항목이 없습니다.</td></tr>`}</tbody></table>`;
+  return `<table class="${cls}"><thead><tr><th>No</th>${minor ? "<th>소분류</th>" : ""}${used.map(c => `<th>${c[1]}</th>`).join("")}${daily ? DAILY.map(d => `<th class="yes">${d[1]}<br>일상점검</th>`).join("") : ""}</tr></thead><tbody>${groups.map(([m, list]) => `<tr class="major"><th colspan="${span}">${esc(m)}</th></tr>${list.map(row).join("")}`).join("") || `<tr><td colspan="${span}" class="empty">등록된 검사 항목이 없습니다.</td></tr>`}</tbody></table>`;
 }
 const materialTable = m => { const note = m.rows.some(r => r.note);
   return `<table class="mat"><thead><tr><th>분류</th><th>항목</th><th>단위</th><th>하한</th><th>상한</th>${note ? "<th>기준</th>" : ""}</tr></thead><tbody>${m.rows.map((r, i) => `<tr><td>${i && m.rows[i - 1].grp === r.grp ? "" : esc(r.grp)}</td><td><b>${esc(r.name)}</b></td><td>${esc(r.unit)}</td><td class="n">${esc(r.lower)}</td><td class="n">${esc(r.upper)}</td>${note ? `<td>${esc(r.note)}</td>` : ""}</tr>`).join("")}</tbody></table>`; };
@@ -271,7 +271,7 @@ async function buildPaper(p, rev, paper, orient, hist) {
   const cell = (k, v) => `<th>${k}</th><td>${esc(v || "-")}</td>`;
   const box = $("#paper"); box.className = `${paper} ${orient}${wide ? " wide" : ""}`;
   box.innerHTML = `<style>@page{size:${paper} ${orient};margin:10mm 10mm 12mm;@bottom-left{content:${cssText(`${p.part_no} ${p.name} · 출력 ${now} · 출력 이후 개정될 수 있으니 최신 개정을 확인하세요.`)};font:8pt "Malgun Gothic","Apple SD Gothic Neo",sans-serif;color:#444}@bottom-right{content:counter(page) " / " counter(pages);font:8pt "Malgun Gothic","Apple SD Gothic Neo",sans-serif;color:#444}}</style>
-   <div class="ptop"><div>${logoImg("printlogo")}<h1>검사기준서</h1></div>${p.approvals.length ? approvals(old ? { approvals: p.approvals.map(a => ({ slot: a.slot })) } : p) : ""}</div>
+   <div class="ptop"><div>${logoImg("printlogo")}<h1>수입검사기준서</h1></div>${p.approvals.length ? approvals(old ? { approvals: p.approvals.map(a => ({ slot: a.slot })) } : p) : ""}</div>
    <table class="pmeta"><tbody><tr>${cell("품번", p.part_no)}${cell("품명", p.name)}${cell("차종", p.car_model)}</tr>
     <tr>${cell("도면번호", d?.drawing_no)}${cell("도면 리비전", rev && `${rev.rev}${old ? " (구버전)" : ""} ${rev.rev_date}`)}${cell("넘버링 도면", rev?.numberings.length && `${rev.rev}-${two(rev.numberings[0].num)}`)}</tr>
     <tr>${cell("기준서 개정", p.std_rev)}${cell("안전특성", p.safety)}${cell("비고", p.note)}</tr></tbody></table>
@@ -284,13 +284,13 @@ async function buildPaper(p, rev, paper, orient, hist) {
 }
 function output(shown, rev) {
   let to = "pdf";
-  const f = form("검사기준서 출력", `<label>용지<select name="page">${opt(PAPERS, `${shown.print.paper}-${shown.print.orient}`)}</select></label>
+  const f = form("수입검사기준서 출력", `<label>용지<select name="page">${opt(PAPERS, `${shown.print.paper}-${shown.print.orient}`)}</select></label>
     <label class="check"><input type="checkbox" name="hist" value="1">개정 이력도 넣기</label>`, async f => {
       const v = vals(f), [paper, orient] = v.page.split("-"), kind = to; to = "pdf";
       const p = await api(`/api/parts/${shown.id}`), r = p.drawing && (p.drawing.revs.find(x => x.id === rev?.id) || p.drawing.revs[0]);
       if (JSON.stringify(p) !== painted) { paintPart(p, r?.id); throw Error("그 사이 내용이 바뀌어 화면을 새로 고쳤습니다. 확인한 뒤 다시 출력하세요."); }
       await buildPaper(p, r, paper, orient, v.hist);
-      const name = ["검사기준서", p.part_no, p.car_model, p.std_rev && `개정${p.std_rev}`].filter(Boolean).join("_");
+      const name = ["수입검사기준서", p.part_no, p.car_model, p.std_rev && `개정${p.std_rev}`].filter(Boolean).join("_");
       await api(`/native/print?${new URLSearchParams({ to: kind, paper, orient, name })}`);
     }, { submit: "PDF로 저장" });
   $("button.main", f).insertAdjacentHTML("afterend", `<button type="button" id="toprinter">프린터로 인쇄</button>`);
@@ -338,7 +338,7 @@ async function editPart(p = {}) {
   const got = await Promise.all([api("/api/drawings"), api("/api/materials")]).catch(e => toast(e.message));
   if (!got) return;
   const [ds, ms] = got;
-  form(p.id ? "기본정보 수정" : "새 검사기준서", `<div class="two">${inp("품번", "part_no", p.part_no, "required")}${inp("차종", "car_model", p.car_model)}</div>${inp("품명", "name", p.name, "required")}
+  form(p.id ? "기본정보 수정" : "새 수입검사기준서", `<div class="two">${inp("품번", "part_no", p.part_no, "required")}${inp("차종", "car_model", p.car_model)}</div>${inp("품명", "name", p.name, "required")}
    <label>도면<select name="drawing_id">${opt([["", "선택 안 함"], ...ds.map(d => [d.id, `${d.drawing_no} ${d.title}`])], p.drawing_id)}</select></label>
    <label>밀시트 기준 (재질)<select name="material_id">${opt([["", "선택 안 함"], ...ms.map(m => [m.id, `${m.name} ${m.spec_no}`])], p.material_id)}</select></label>
    <div class="two"><label>안전특성<select name="safety">${opt(["해당없음", "안전-S", "법규-R", "중요-C"], p.safety)}</select></label><label>상태<select name="status">${opt(["사용", "작성중", "폐지"], p.status)}</select></label></div>${inp("비고", "note", p.note)}`,
@@ -349,14 +349,14 @@ const MINORS = { [DIMS]: ["길이", "외경", "내경", "두께", "각도", "하
 function editItems(p, rev) {
   const first = !p.items.length && !p.checks.length, majors = [DIMS, ...p.majors];
   const start = m => m !== DIMS ? p.checks.filter(c => c.major === m) : p.items.length ? p.items : (rev?.balloons || []).map(b => ({ no: b.no }));
-  const row = (m, i = {}) => `<tr><td>${m === DIMS ? `<input name="no" value="${esc(i.no)}" inputmode="numeric" aria-label="번호" style="min-width:50px">` : `<span class="sub">자동</span>`}</td><td><input name="minor" value="${esc(i.minor)}" list="mn${majors.indexOf(m)}" aria-label="소분류"></td>${COLS.map(([k, t]) => `<td>${k === "kind" ? `<select name="kind" aria-label="구분">${opt(["", "S", "C", "일반"], i.kind)}</select>` : `<input name="${k}" aria-label="${t}" value="${esc(i[k])}">`}</td>`).join("")}<td><button type="button" class="danger" data-del>삭제</button></td></tr>`;
+  const row = (m, i = {}) => `<tr><td>${m === DIMS ? `<input name="no" value="${esc(i.no)}" inputmode="numeric" aria-label="번호" style="min-width:50px">` : `<span class="sub">자동</span>`}</td><td><input name="minor" value="${esc(i.minor)}" list="mn${majors.indexOf(m)}" aria-label="소분류"></td>${COLS.map(([k, t]) => `<td>${k === "kind" ? `<select name="kind" aria-label="구분">${opt(["", "S", "C", "일반"], i.kind)}</select>` : `<input name="${k}" aria-label="${t}" value="${esc(i[k])}">`}</td>`).join("")}${DAILY.map(([k, t]) => `<td class="yes"><input type="checkbox" name="${k}" aria-label="${t} 일상점검" ${i[k] ? "checked" : ""}></td>`).join("")}<td><button type="button" class="danger" data-del>삭제</button></td></tr>`;
   const f = form(`규격 수정: ${p.name} ${p.car_model}`, `${p.spec_checked ? "" : `<p class="warn">현재 도면과 규격을 비교하세요. 바뀐 값이 없으면 그대로 저장해도 확인한 것으로 기록됩니다.</p>`}
    <p class="sub" style="margin:0">DIM'S는 도면 번호와 연결됩니다. 나머지는 번호가 자동으로 붙습니다 (예: 외관-1).</p>
-   <div class="tw"><table class="edit"><thead><tr><th>No</th><th>소분류</th>${COLS.map(c => `<th>${c[1]}</th>`).join("")}<th></th></tr></thead>${majors.map((m, n) => `<tbody data-major="${n}"><tr class="major"><th colspan="${COLS.length + 3}">${esc(m)} <button type="button" data-more="${n}">항목 추가</button></th></tr>${start(m).map(i => row(m, i)).join("")}</tbody>`).join("")}</table></div>
+   <div class="tw"><table class="edit"><thead><tr><th>No</th><th>소분류</th>${COLS.map(c => `<th>${c[1]}</th>`).join("")}${DAILY.map(d => `<th class="yes">${d[1]}<br>일상점검</th>`).join("")}<th></th></tr></thead>${majors.map((m, n) => `<tbody data-major="${n}"><tr class="major"><th colspan="${COLS.length + 5}">${esc(m)} <button type="button" data-more="${n}">항목 추가</button></th></tr>${start(m).map(i => row(m, i)).join("")}</tbody>`).join("")}</table></div>
    ${majors.map((m, n) => `<datalist id="mn${n}">${(MINORS[m] || []).map(x => `<option value="${x}">`).join("")}</datalist>`).join("")}
    <div class="two">${inp("기준서 개정번호", "std_rev", p.std_rev || "00")}${inp("변경 사유", "reason", "", first ? 'placeholder="제정"' : 'placeholder="예: 도면 개정, 고객 요청"')}${inp("승인자", "approver", p.approver)}</div>`,
     async f => {
-      const read = n => $$(`tbody[data-major="${n}"] tr:not(.major)`, f).map(tr => Object.fromEntries($$("input,select", tr).map(e => [e.name, e.value.trim()])));
+      const read = n => $$(`tbody[data-major="${n}"] tr:not(.major)`, f).map(tr => Object.fromEntries($$("input,select", tr).map(e => [e.name, e.type === "checkbox" ? e.checked : e.value.trim()])));
       const v = n => f.elements[n].value;
       const items = read(0).filter(i => Object.values(i).some(Boolean));
       const checks = p.majors.flatMap((major, n) => read(n + 1).filter(i => Object.values(i).some(Boolean)).map(i => ({ ...i, major })));

@@ -910,3 +910,46 @@ def test_version_is_shown_before_connecting(tmp_path):
     import core
     s = create_app(tmp_path / "x").test_client().get("/api/state").json
     assert s["app"] == core.VERSION == "개발판" and not s["connected"]
+
+
+# ── 일상점검 여부 ──
+def daily(p): return {str(x.get("no") or x["label"]): (x["supplier"], x["own"]) for x in p["items"] + p["checks"]}
+
+
+def test_daily_check_flags(app, c):
+    pid, _ = ready(c)
+    assert daily(get(c, pid)) == {"1": (False, False)}
+    item = {"no": 1, "name": "길이", "spec": "10"}
+    assert put_spec(c, pid, [{**item, "supplier": True, "own": False}], [{**LOOK, "supplier": True, "own": True}, MILL]).status_code == 200
+    p = get(account(app, c, "viewer"), pid)
+    assert daily(p) == {"1": (True, False), "외관-1": (True, True), "재질-1": (False, False)}
+    assert "1번 협력사 일상점검: 아니오 → 예" in p["history"][0]["change"]
+    assert put_spec(c, pid, [{**item, "supplier": False, "own": True}], [MILL, {**LOOK, "supplier": False, "own": True}]).status_code == 200
+    p = get(c, pid); change = p["history"][0]["change"]
+    assert daily(p) == {"1": (False, True), "외관-1": (False, True), "재질-1": (False, False)}
+    assert "1번 당사 일상점검: 아니오 → 예" in change and "외관 '흠' 협력사 일상점검: 예 → 아니오" in change
+    assert put_spec(c, pid, [{**item, "supplier": "예"}]).status_code == 400
+
+
+def test_older_program_keeps_daily_flags(c):
+    pid, _ = ready(c); item = {"no": 1, "name": "길이", "spec": "10"}
+    put_spec(c, pid, [{**item, "supplier": True, "own": True}], [{**LOOK, "supplier": True, "own": False}])
+    assert put_spec(c, pid, [{**item, "spec": "11"}], [COLOR, LOOK]).status_code == 200     # v1.0.4는 이 값을 모른다
+    assert daily(get(c, pid)) == {"1": (True, True), "외관-1": (False, False), "외관-2": (True, False)}
+    assert put_spec(c, pid, [item], []).status_code == 200
+    put_spec(c, pid, [item], [LOOK])                                                      # 지웠다가 다시 넣으면 체크는 비어 있다
+    assert daily(get(c, pid))["외관-1"] == (False, False)
+
+
+def test_daily_flags_change_drops_signature(c):
+    pid, _ = ready(c); sign_image(c); sign(c, pid)
+    assert put_spec(c, pid, [{"no": 1, "name": "길이", "spec": "10", "own": True}]).status_code == 200
+    assert signed(c, pid)["작성"] is None
+
+
+def test_daily_flags_with_data_made_before(c, share, tmp_path):
+    import db
+    pid, _ = ready(c)
+    st = db.Store(share, tmp_path / "old"); base, tmp = st.checkout(); con = db.connect(tmp)
+    con.execute("DROP TABLE daily"); con.commit(); con.close(); st.publish(base, tmp)
+    assert daily(get(c, pid)) == {"1": (False, False)}

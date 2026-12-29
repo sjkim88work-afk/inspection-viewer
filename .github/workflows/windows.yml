@@ -75,4 +75,4 @@ jobs:
       - name: 릴리스 등록
         run: |
           python3 -c "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', 'dist', 'InspectionViewer')" "InspectionViewer-windows-$TAG"
-          gh release create "$TAG" "InspectionViewer-windows-$TAG.zip" --verify-tag --title "검사기준서 $TAG" --notes-file 릴리스_안내.md
+          gh release create "$TAG" "InspectionViewer-windows-$TAG.zip" --verify-tag --title "수입검사기준서 $TAG" --notes-file 릴리스_안내.md

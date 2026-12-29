@@ -29,6 +29,7 @@ PART = {"part_no": "품번", "name": "품명", "car_model": "차종", "safety": 
 ITEM = {"name": "항목", "kind": "구분", "spec": "규격", "lower": "하한", "upper": "상한", "method": "측정방법",
         "gauge": "측정기", "sample": "샘플수", "criteria": "판정기준"}
 DIMS = "DIM'S"  # 도면 번호를 따라가는 대분류. 나머지 대분류는 checks 표에 둔다
+DAILY = {"supplier": "협력사 일상점검", "own": "당사 일상점검"}
 MATERIAL = {"name": "재질", "spec_no": "적용 규격", "rev": "개정", "note": "비고"}
 MROW = {"grp": "분류", "name": "항목", "unit": "단위", "lower": "하한", "upper": "상한", "note": "기준"}
 ROLES = {"viewer": 1, "editor": 2, "admin": 3}
@@ -190,6 +191,11 @@ def diff_material(a, old, b, new):
     out += [f"삭제: {k[1]}" for k in old if k not in new] + [f"추가: {k[1]}" for k in new if k not in old]
     out += [f"{k[1]} {MROW[f]}: {old[k][f] or '(없음)'} → {new[k][f] or '(없음)'}" for k in new if k in old for f in MROW if old[k][f] != new[k][f]]
     return out or (["항목 순서 변경"] if list(old) != list(new) else [])
+
+
+def daily_key(r):
+    """일상점검 여부를 찾는 열쇠. DIM'S는 번호, 나머지는 순서가 바뀌어도 그대로인 분류와 이름을 쓴다."""
+    return str(int(r["no"])) if r.get("no") else json.dumps([clean(r.get(k)) for k in ("major", "minor", "name")], ensure_ascii=False)
 
 
 def diff_items(old, new):
@@ -723,9 +729,11 @@ def create_app(home, folder=None, demo=False):
         p = one("SELECT * FROM parts WHERE id=?", pid, missing="검사기준서를 찾을 수 없습니다.")
         minors = {r["no"]: r["minor"] for r in added("SELECT no,minor FROM item_minors WHERE part_id=?", pid)}
         p["items"] = [{**i, "minor": minors.get(i["no"], "")} for i in rows("SELECT * FROM items WHERE part_id=? ORDER BY no", pid)]
-        p["majors"] = part_majors(pid)
+        p["majors"], flags = part_majors(pid), daily_of(pid)
         p["checks"] = [{**c, "label": f"{c['major']}-{c['seq']}"} for m in p["majors"]
                        for c in added("SELECT * FROM checks WHERE part_id=? AND major=? ORDER BY seq", pid, m)]
+        for r in p["items"] + p["checks"]:
+            r.update(flags.get(daily_key(r), dict.fromkeys(DAILY, False)))
         mid = material_of(pid)
         p["material_id"], p["material"] = mid, mid and material_full(one("SELECT * FROM materials WHERE id=?", mid))
         p["history"] = rows("SELECT * FROM history WHERE part_id=? ORDER BY id DESC", pid)
@@ -744,6 +752,9 @@ def create_app(home, folder=None, demo=False):
         """설정의 대분류에, 설정에서는 빠졌지만 이 기준서가 이미 쓰는 것을 더한다."""
         out = majors()
         return out + [r["major"] for r in added("SELECT DISTINCT major FROM checks WHERE part_id=? ORDER BY major", pid) if r["major"] not in out]
+
+    def daily_of(pid):
+        return {r["item"]: {k: bool(r[k]) for k in DAILY} for r in added("SELECT * FROM daily WHERE part_id=?", pid)}
 
     def material_of(pid):
         r = added("SELECT material_id FROM part_material WHERE part_id=?", pid)
@@ -876,6 +887,17 @@ def create_app(home, folder=None, demo=False):
         had = {k: had[k] for m in order for k in had if k[0] == m}
         checks = parse_checks(d["checks"], order) if "checks" in d else had
         change += diff_checks(had, checks)
+        flags, kept = daily_of(pid), {}
+        before = {str(no) for no in old} | {json.dumps(k, ensure_ascii=False) for k in had}
+        sent = [*d["items"], *(d["checks"] if "checks" in d else [dict(zip(("major", "minor", "name"), k)) for k in had])]
+        for r in sent:
+            k = daily_key(r)
+            was = flags.get(k, dict.fromkeys(DAILY, False))
+            kept[k] = now = {f: r.get(f, was[f]) for f in DAILY}  # v1.0.4까지의 프로그램은 이 값을 보내지 않는다
+            if not all(isinstance(v, bool) for v in now.values()):
+                raise Bad("잘못된 요청입니다.")
+            label = f"{int(r['no'])}번" if r.get("no") else f"{clean(r['major'])} '{clean(r['name'])}'"
+            change += [f"{label} {t}: {'예' if was[f] else '아니오'} → {'예' if now[f] else '아니오'}" for f, t in DAILY.items() if k in before and was[f] != now[f]]
         reason, std_rev = clean(d.get("reason")), clean(d.get("std_rev")) or p["std_rev"] or "00"
         if change and (old or had) and not reason:
             raise Bad("변경 사유를 입력하세요.")
@@ -889,6 +911,8 @@ def create_app(home, folder=None, demo=False):
                           [(pid, no, *it.values()) for no, it in new.items()])
         g.con.execute("DELETE FROM item_minors WHERE part_id=?", (pid,))
         g.con.executemany("INSERT INTO item_minors VALUES(?,?,?)", [(pid, no, minors[no]) for no in new if minors.get(no)])
+        g.con.execute("DELETE FROM daily WHERE part_id=?", (pid,))
+        g.con.executemany("INSERT INTO daily VALUES(?,?,?,?)", [(pid, k, int(v["supplier"]), int(v["own"])) for k, v in kept.items() if any(v.values())])
         g.con.execute("DELETE FROM checks WHERE part_id=?", (pid,))
         seq = {}
         for (major, minor, _), it in checks.items():

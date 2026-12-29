@@ -19,7 +19,7 @@ extra = []
 if win:  # 실행파일의 속성 → 자세히에 보이는 버전
     m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", version)
     nums = (*map(int, m.groups()), 0) if m else (0, 0, 0, 0)
-    texts = {"FileDescription": "검사기준서", "ProductName": "검사기준서", "FileVersion": version, "ProductVersion": version}
+    texts = {"FileDescription": "수입검사기준서", "ProductName": "수입검사기준서", "FileVersion": version, "ProductVersion": version}
     (work / "version_info.py").write_text(
         f"VSVersionInfo(ffi=FixedFileInfo(filevers={nums}, prodvers={nums}), kids=[StringFileInfo([StringTable('041204B0', "
         f"[{', '.join(f'StringStruct({k!r}, {v!r})' for k, v in texts.items())}])]), VarFileInfo([VarStruct('Translation', [0x412, 1200])])])",
