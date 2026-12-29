@@ -502,3 +502,77 @@ def test_bad_parts_leave_no_drawing(c, share, parts):
     assert drawing_for(c, parts).status_code == 400
     assert [d["drawing_no"] for d in c.get("/api/drawings").json] == ["FIRST"]
     assert len(list((share / "drawings").iterdir())) == before
+
+
+# ── TIF 도면 ──
+def page_image(c, page=1):
+    folder = c.get("/api/drawings").json[0]["revs"][0]["folder"]
+    return Image.open(io.BytesIO(c.get(f"/pages/{folder}/{page}.png").data)).convert("L")
+
+
+def tif(*pages, **kw):
+    b = io.BytesIO(); pages[0].save(b, "TIFF", save_all=True, append_images=pages[1:], **kw); b.seek(0)
+    return b
+
+
+def scan(size=(900, 600), box=(100, 100, 300, 200)):
+    im = Image.new("1", size, 1); im.paste(0, box)
+    return im
+
+
+@pytest.mark.parametrize("name", ["스캔.tif", "SCAN.TIFF"])
+def test_multipage_bilevel_tif(c, name):
+    b = tif(scan(), scan(box=(600, 400, 800, 500)), compression="group4"); raw = b.getvalue()
+    r = drawing(c, file=b, name=name)
+    assert r.status_code == 200, r.json
+    assert c.get("/api/drawings").json[0]["revs"][0]["pages"] == 2
+    one, two = page_image(c, 1), page_image(c, 2)
+    assert (one.getpixel((200, 150)), one.getpixel((700, 450))) == (0, 255)
+    assert (two.getpixel((200, 150)), two.getpixel((700, 450))) == (255, 0)
+    assert c.get(f"/files/{r.json['rev_id']}").data == raw
+    assert number(c, r.json["rev_id"], [B1 | {"page": 2}], 0).status_code == 200
+    assert c.get(f"/numbered/{r.json['rev_id']}/0.pdf").data[:4] == b"%PDF"
+
+
+def test_large_scan_keeps_thin_lines_dark(c):
+    im = scan((13200, 9300), (6600, 0, 6602, 9300))   # A0급 스캔의 2픽셀 세로선
+    assert drawing(c, file=tif(im, compression="group4"), name="a.tif").status_code == 200
+    out = page_image(c)
+    assert max(out.size) == 4000
+    assert min(out.crop((1990, 1000, 2010, 1001)).get_flattened_data()) < 60
+    assert out.getpixel((500, 500)) == 255
+
+
+@pytest.mark.parametrize("mode,white,black", [("I;16", 65535, 0), ("CMYK", (0, 0, 0, 0), (0, 0, 0, 255)), ("L", 255, 0), ("RGBA", (0, 0, 0, 0), (0, 0, 0, 255))])
+def test_tif_color_modes(c, mode, white, black):
+    im = Image.new(mode, (400, 300), white); im.paste(black, (100, 100, 200, 200))
+    assert drawing(c, file=tif(im), name="a.tif").status_code == 200
+    out = page_image(c)
+    assert out.getpixel((20, 20)) > 245 and out.getpixel((150, 150)) < 40
+
+
+@pytest.mark.parametrize("pages", [1, 2])
+def test_rotated_tif_is_upright(c, pages):
+    im = Image.new("L", (400, 300), 255); im.paste(0, (0, 0, 80, 60))   # 왼쪽 위 표시 → 시계 방향 90도 → 오른쪽 위
+    assert drawing(c, file=tif(*[im] * pages, tiffinfo={274: 6}), name="a.tif").status_code == 200
+    for n in range(1, pages + 1):
+        out = page_image(c, n)
+        assert out.size == (300, 400)
+        assert (out.getpixel((280, 20)), out.getpixel((20, 20)), out.getpixel((280, 380))) == (0, 255, 255)
+
+
+def test_rotated_jpg_is_upright(c):
+    im = Image.new("L", (400, 300), 255); im.paste(0, (0, 0, 80, 60))
+    exif = Image.Exif(); exif[274] = 6
+    b = io.BytesIO(); im.save(b, "JPEG", exif=exif); b.seek(0)
+    assert drawing(c, file=b, name="a.jpg").status_code == 200
+    out = page_image(c)
+    assert out.size == (300, 400) and out.getpixel((280, 20)) < 40 and out.getpixel((20, 20)) > 215
+
+
+def test_too_many_or_broken_tif_rejected(c, share):
+    many = tif(*[Image.new("1", (20, 20), 1)] * 31)
+    assert "30" in drawing(c, file=many, name="a.tif").json["error"]
+    cut = tif(Image.effect_noise((600, 600), 90)).getvalue()[:5000]
+    assert drawing(c, file=io.BytesIO(cut), name="a.tif").status_code == 400
+    assert list((share / "drawings").iterdir()) == []
