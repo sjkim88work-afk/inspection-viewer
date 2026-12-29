@@ -904,3 +904,9 @@ def test_signature_made_by_v1_0_2_stays_valid(c, share, tmp_path):
     pid, d = ready(c); sign_image(c); sign(c, pid)
     p = get(c, pid); r = p["drawing"]["revs"][0]
     assert p["stamp"] == f"{p['version']}.{r['id']}.{r['version']}"
+
+
+def test_version_is_shown_before_connecting(tmp_path):
+    import core
+    s = create_app(tmp_path / "x").test_client().get("/api/state").json
+    assert s["app"] == core.VERSION == "개발판" and not s["connected"]

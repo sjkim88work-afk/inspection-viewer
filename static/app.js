@@ -56,7 +56,7 @@ function paintTop() {
   $("nav").hidden = !ready; $("[data-nav=users]").hidden = !me.boss; $("[data-nav=settings]").hidden = !me.edit;
   $("#who").innerHTML = u ? `${esc(u.name)} <small>${ROLE[u.role]}</small>` : "";
   $("#logout").hidden = !u; $("#mypw").hidden = !me.edit; $("#demo").hidden = !me.demo;
-  paintLogo();
+  paintLogo(); $("#ver").textContent = me.app;
 }
 $("#logout").onclick = async () => { if (!leave()) return; try { await api("/api/logout", "POST"); await start(); } catch (e) { toast(e.message); } };
 const pwInputs = first => `<label>${first ? "비밀번호" : "새 비밀번호"} (8자 이상)<input type="password" name="new" required minlength="8" autocomplete="new-password"></label><label>한 번 더<input type="password" name="again" required autocomplete="new-password"></label>`;

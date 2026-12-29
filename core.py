@@ -34,6 +34,18 @@ MROW = {"grp": "분류", "name": "항목", "unit": "단위", "lower": "하한", 
 ROLES = {"viewer": 1, "editor": 2, "admin": 3}
 
 
+
+def app_version():
+    """build.py가 릴리스 태그로 만들어 넣은 버전. 코드를 직접 실행하면 '개발판'."""
+    try:
+        return (Path(__file__).parent / "version.txt").read_text(encoding="utf-8").strip() or "개발판"
+    except OSError:
+        return "개발판"
+
+
+VERSION = app_version()
+
+
 class Bad(Exception):
     def __init__(self, msg, code=400):
         self.msg, self.code = msg, code
@@ -555,7 +567,7 @@ def create_app(home, folder=None, demo=False):
     @app.get("/api/state")
     def state():
         out = dict(demo=demo, path=link["path"], connected=False,
-                   user=None, needs_setup=False, version=None, logo=None)
+                   user=None, needs_setup=False, version=None, logo=None, app=VERSION)
         try:
             out["version"] = f"{store().id}-{store().number()}"
             g.con = store().open()

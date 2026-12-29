@@ -41,6 +41,13 @@ jobs:
           python tests/print_window.py
       - name: 실행파일 만들기 (실행 확인 포함)
         run: python build.py "$env:RUNNER_TEMP\build"
+      - name: 버전 정보 확인
+        run: |
+          $want = (Get-Content "$env:RUNNER_TEMP\build\version.txt" -Encoding utf8).Trim()
+          $got = (Get-Item "$env:RUNNER_TEMP\build\dist\InspectionViewer\InspectionViewer.exe").VersionInfo.ProductVersion.Trim()
+          Write-Output "버전: $want / 파일 속성: $got"
+          if ($want -ne $got) { exit 1 }
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $got -ne $env:GITHUB_REF_NAME) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: InspectionViewer-windows
