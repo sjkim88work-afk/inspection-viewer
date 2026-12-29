@@ -21,7 +21,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMainWindow, QMessageBox
 
 import db
-from core import create_app
+from core import VERSION, create_app
 
 TITLE = "검사기준서"
 HOME_URL = QUrl("app://local/")
@@ -151,7 +151,7 @@ class Window(QMainWindow):
     def __init__(self, core):
         super().__init__()
         self.core, self.closing, self.printer = core, False, None
-        self.setWindowTitle(TITLE)
+        self.setWindowTitle(f"{TITLE} {VERSION}")
         self.resize(1400, 900)
         self.profile = QWebEngineProfile(self)  # 이름이 없으면 디스크에 아무것도 남기지 않는다
         self.handler = Handler(core, self)
@@ -271,7 +271,7 @@ def reset_admin(folder, home):
 def self_check(window):
     """화면이 뜨고 처리부와 연결되는지 확인하고 끝낸다. 결과는 종료 코드로 알린다."""
     def look():
-        window.page.runJavaScript("!!document.querySelector('.gate') && 'connected' in me && ['로그인이 필요합니다.', me.connected || me.path ? '' : '네트워크 폴더에 연결할 수 없습니다. 사내망 연결과 폴더 접근 권한을 확인하세요.'].includes(window.checked)",
+        window.page.runJavaScript(f"document.querySelector('#ver').textContent === {json.dumps(VERSION)} && " + "!!document.querySelector('.gate') && 'connected' in me && ['로그인이 필요합니다.', me.connected || me.path ? '' : '네트워크 폴더에 연결할 수 없습니다. 사내망 연결과 폴더 접근 권한을 확인하세요.'].includes(window.checked)",
                                   lambda ok: QApplication.exit(0 if ok else 1))
     # 로그인 전 요청이 거부되고 그 이유가 화면까지 오는지도 함께 본다
     QTimer.singleShot(3000, lambda: window.page.runJavaScript("api('/api/parts').catch(e => window.checked = e.message); 0"))
