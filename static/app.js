@@ -6,8 +6,14 @@ let me = {}, query = "", showAll = false, zoom = 100, dirty = false, seq = 0;
 
 async function api(url, method = "GET", data) {
   const o = { method };
-  if (data instanceof FormData) o.body = data;
-  else if (data) { o.body = JSON.stringify(data); o.headers = { "Content-Type": "application/json" }; }
+  if (data) {
+    // 파일을 그대로 넘기면 프로그램 창이 읽다가 멈춘다. 여기서 모두 읽어 내용과 정확한 크기를 넘긴다 (run.py의 read_body 참고)
+    let m;
+    try { m = new Response(data instanceof FormData ? data : JSON.stringify(data)); o.body = await m.arrayBuffer(); }
+    catch { throw Error("파일을 읽지 못했습니다. 파일이 열리는지 확인하고 다시 선택하세요."); }
+    if (o.body.byteLength > 60 * 1024 * 1024) throw Error("파일이 너무 큽니다. 60MB까지 등록할 수 있습니다.");
+    o.headers = { "Content-Type": data instanceof FormData ? m.headers.get("Content-Type") : "application/json", "X-Body-Size": o.body.byteLength };
+  }
   let r;
   try { r = await fetch(url, { ...o, signal: AbortSignal.timeout(method === "GET" ? 25000 : 120000) }); } catch { throw Error("응답이 없습니다. 네트워크 폴더에 연결되는지 확인하세요."); }
   const j = await r.json().catch(() => ({ error: "응답을 읽지 못했습니다." }));
@@ -25,8 +31,8 @@ function form(title, html, save, { wide, submit = "저장" } = {}) {
   const f = $("form", dlg);
   $("[data-x]", f).onclick = () => dlg.close();
   f.onsubmit = async e => {
-    e.preventDefault(); const b = $("button.main", f); b.disabled = true; $(".err", f).textContent = "";
-    try { await save(f); dlg.close(); } catch (x) { $(".err", f).textContent = x.message; } finally { b.disabled = false; }
+    e.preventDefault(); const b = $("button.main", f); b.disabled = true; b.textContent = "처리 중…"; $(".err", f).textContent = "";
+    try { await save(f); dlg.close(); } catch (x) { $(".err", f).textContent = x.message; } finally { b.disabled = false; b.textContent = submit; }
   };
   dlg.showModal(); return f;
 }

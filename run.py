@@ -47,6 +47,21 @@ class Core:
         return r.status_code, r.headers, r.get_data()
 
 
+def read_body(job, size):
+    """요청 본문을 정확한 크기로 한 번에 읽는다. 읽지 못하면 None.
+
+    Qt 6.12의 본문 읽기는 여러 번에 나눠 읽으면(readAll 포함) 끝을 알아채지 못해 무한히 돌고 창이 멈춘다.
+    """
+    size = int(size) if size and size.isdigit() else 0
+    if not size:
+        return b""
+    dev = job.requestBody()
+    if not dev or not dev.open(QIODevice.OpenModeFlag.ReadOnly | QIODevice.OpenModeFlag.Unbuffered):
+        return None
+    body = bytes(dev.read(size))
+    return body if len(body) == size else None
+
+
 class Handler(QWebEngineUrlSchemeHandler):
     """창의 요청을 작업 스레드에서 처리해, 네트워크 폴더가 느려도 창이 멈추지 않게 한다."""
     finished = Signal(object, int, str, bytes)
@@ -66,13 +81,12 @@ class Handler(QWebEngineUrlSchemeHandler):
         if path == "/native/folder":
             QTimer.singleShot(0, lambda: self.pick(job))
             return
-        headers = {bytes(k).decode(): bytes(v).decode("latin-1") for k, v in job.requestHeaders().items()}
-        headers = {k: v for k, v in headers.items() if k.lower() == "content-type"}
-        body = b""
-        if method not in ("GET", "HEAD"):
-            dev = job.requestBody()
-            if dev and (dev.isOpen() or dev.open(QIODevice.OpenModeFlag.ReadOnly)):
-                body = bytes(dev.readAll())
+        sent = {bytes(k).decode(): bytes(v).decode("latin-1") for k, v in job.requestHeaders().items()}
+        headers = {k: v for k, v in sent.items() if k.lower() == "content-type"}
+        body = b"" if method in ("GET", "HEAD") else read_body(job, {k.lower(): v for k, v in sent.items()}.get("x-body-size"))
+        if body is None:
+            QTimer.singleShot(0, lambda: self.reply(job, 400, "application/json", '{"error":"보낸 내용을 읽지 못했습니다. 다시 시도하세요."}'.encode()))
+            return
 
         def work():
             try:
