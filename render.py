@@ -37,15 +37,20 @@ def _pdf(src, outdir):
             pdf.close()
 
 
-def render_logo(f, out: Path) -> None:
-    """회사 로고를 투명 배경을 살려 PNG로 저장한다."""
+def render_picture(f, out: Path, size, trim=False) -> None:
+    """로고나 서명을 투명 배경을 살려 PNG로 저장한다. trim이면 둘레의 빈 여백을 잘라낸다."""
     try:
         with Image.open(f, formats=("PNG", "JPEG")) as im:
             im = ImageOps.exif_transpose(im).convert("RGBA")
-            im.thumbnail((1200, 400))
+            if trim:
+                ink = Image.alpha_composite(Image.new("RGBA", im.size, "white"), im).convert("L").point(lambda v: 255 * (v < 200))
+                if not ink.getbbox():
+                    raise ValueError("빈 그림")
+                im = im.crop(ink.getbbox())
+            im.thumbnail(size)
             im.save(out)
     except Exception as e:
-        raise ValueError("로고를 열 수 없습니다. PNG나 JPG 파일을 선택하세요.") from e
+        raise ValueError("그림을 읽을 수 없습니다. 내용이 있는 PNG나 JPG 파일을 선택하세요.") from e
 
 
 def _image(src, outdir):

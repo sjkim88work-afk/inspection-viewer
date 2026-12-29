@@ -41,7 +41,6 @@ CREATE TABLE IF NOT EXISTS balloons(
 CREATE TABLE IF NOT EXISTS numberings(
   rev_id INTEGER NOT NULL REFERENCES revs(id), num INTEGER NOT NULL, at TEXT NOT NULL, author TEXT NOT NULL,
   change TEXT NOT NULL, reason TEXT DEFAULT '', balloons TEXT NOT NULL, PRIMARY KEY(rev_id, num));
-CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS parts(
   id INTEGER PRIMARY KEY, part_no TEXT NOT NULL, name TEXT NOT NULL, car_model TEXT NOT NULL DEFAULT '',
   drawing_id INTEGER REFERENCES drawings(id),
@@ -55,6 +54,14 @@ CREATE TABLE IF NOT EXISTS items(
 CREATE TABLE IF NOT EXISTS history(
   id INTEGER PRIMARY KEY, part_id INTEGER NOT NULL REFERENCES parts(id), std_rev TEXT, at TEXT NOT NULL,
   change TEXT NOT NULL, reason TEXT DEFAULT '', author TEXT DEFAULT '', approver TEXT DEFAULT '');
+"""
+# v1.0.0 뒤에 더한 표. 예전 데이터에는 없으므로 저장할 때마다 없으면 만든다
+ADDED = """
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS signatures(login TEXT PRIMARY KEY, folder TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS signs(
+  part_id INTEGER NOT NULL REFERENCES parts(id), slot TEXT NOT NULL, login TEXT NOT NULL, name TEXT NOT NULL,
+  folder TEXT NOT NULL, at TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY(part_id, slot));
 """
 
 
@@ -122,7 +129,7 @@ class Store:
             (root / MARK).write_text(json.dumps({"id": uuid.uuid4().hex}), encoding="utf-8")
             store = cls(root, cache)
             tmp = store.temp()
-            con = connect(tmp); con.executescript(SCHEMA); con.close()
+            con = connect(tmp); con.executescript(SCHEMA + ADDED); con.close()
             store.publish(0, tmp)
             return store
         except BaseException:
@@ -248,7 +255,9 @@ class Store:
         """관리자 계정만 지워 처음 설정 화면이 다시 나오게 한다. 다른 데이터와 계정은 그대로 둔다."""
         for _ in range(20):
             base, tmp = self.checkout()
-            con = connect(tmp); con.execute("DELETE FROM users WHERE role='admin'"); con.commit(); con.close()
+            con = connect(tmp); con.executescript(ADDED)
+            con.execute("DELETE FROM signatures WHERE login IN (SELECT login FROM users WHERE role='admin')")
+            con.execute("DELETE FROM users WHERE role='admin'"); con.commit(); con.close()
             try:
                 return self.publish(base, tmp)
             except Conflict:

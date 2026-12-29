@@ -38,6 +38,7 @@ jobs:
           python tests/upload_window.py 2 8
           python tests/upload_window.py 10 40
           python tests/upload_window.py 3 20 tif
+          python tests/print_window.py
       - name: 실행파일 만들기 (실행 확인 포함)
         run: python build.py "$env:RUNNER_TEMP\build"
       - uses: actions/upload-artifact@v4

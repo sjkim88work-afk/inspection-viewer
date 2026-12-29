@@ -5,13 +5,15 @@
 """
 import argparse
 import json
+import re
 import sys
 import tempfile
 import threading
 from pathlib import Path
 
 import shiboken6
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMarginsF, Qt, QThreadPool, QTimer, QUrl, QUrlQuery, Signal
+from PySide6.QtGui import QPageLayout, QPageSize
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestJob, QWebEngineUrlScheme,
                                      QWebEngineUrlSchemeHandler)
@@ -80,6 +82,12 @@ class Handler(QWebEngineUrlSchemeHandler):
         method = bytes(job.requestMethod()).decode()
         if path == "/native/folder":
             QTimer.singleShot(0, lambda: self.pick(job))
+            return
+        if path.startswith("/native/print?"):
+            q = dict(QUrlQuery(url).queryItems(QUrl.ComponentFormattingOption.FullyDecoded))
+            # 저장 위치를 고르는 동안 화면이 기다리지 않도록 먼저 답한다
+            QTimer.singleShot(0, lambda: self.reply(job, 200, "application/json", b"{}"))
+            QTimer.singleShot(50, lambda: self.window.output(q))
             return
         sent = {bytes(k).decode(): bytes(v).decode("latin-1") for k, v in job.requestHeaders().items()}
         headers = {k: v for k, v in sent.items() if k.lower() == "content-type"}
@@ -152,19 +160,34 @@ class Window(QMainWindow):
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.page = Page(self.profile, self)
         self.view.setPage(self.page)
-        self.view.printRequested.connect(self.print_page)
+        self.page.pdfPrintingFinished.connect(self.pdf_done)
         self.view.printFinished.connect(self.print_done)
         self.setCentralWidget(self.view)
         self.view.load(HOME_URL)
 
-    def print_page(self):
+    def output(self, q):
+        """화면이 준비한 출력용 문서를 PDF로 저장하거나 프린터로 보낸다."""
+        layout = page_layout(q.get("paper"), q.get("orient"))
+        if q.get("to") == "pdf":
+            name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", q.get("name") or "검사기준서")
+            target, _ = QFileDialog.getSaveFileName(self, "PDF로 저장", str(Path.home() / f"{name}.pdf"), "PDF (*.pdf)")
+            if target:
+                self.page.printToPdf(target, layout)
+            return
         if self.printer:
             return
         self.printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        self.printer.setPageLayout(layout)
         if QPrintDialog(self.printer, self).exec() == QDialog.DialogCode.Accepted:
             self.view.print(self.printer)
         else:
             self.printer = None
+
+    def pdf_done(self, path, ok):
+        if ok:
+            self.page.runJavaScript("toast('PDF를 저장했습니다')")
+        else:
+            QMessageBox.warning(self, TITLE, f"PDF를 저장하지 못했습니다. 같은 이름의 파일이 열려 있으면 닫고 다시 하세요.\n{path}")
 
     def print_done(self, ok):
         self.printer = None
@@ -206,6 +229,12 @@ class Window(QMainWindow):
             return
         self.closing = True
         self.close()
+
+
+def page_layout(paper, orient):
+    size = QPageSize(QPageSize.PageSizeId.A3 if paper == "A3" else QPageSize.PageSizeId.A4)
+    way = QPageLayout.Orientation.Landscape if orient == "landscape" else QPageLayout.Orientation.Portrait
+    return QPageLayout(size, way, QMarginsF(10, 10, 10, 12), QPageLayout.Unit.Millimeter)
 
 
 def _disposition(value):
