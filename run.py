@@ -9,11 +9,13 @@ import re
 import sys
 import tempfile
 import threading
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 import shiboken6
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMarginsF, Qt, QThreadPool, QTimer, QUrl, QUrlQuery, Signal
-from PySide6.QtGui import QPageLayout, QPageSize
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMarginsF, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QPageLayout, QPageSize
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWebEngineCore import (QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestJob, QWebEngineUrlScheme,
                                      QWebEngineUrlSchemeHandler)
@@ -83,8 +85,15 @@ class Handler(QWebEngineUrlSchemeHandler):
         if path == "/native/folder":
             QTimer.singleShot(0, lambda: self.pick(job))
             return
+        q = dict(parse_qsl(url.query(QUrl.ComponentFormattingOption.FullyEncoded)))  # 화면은 빈칸을 +로 보낸다
+        native = {"/native/export/folder": self.window.export_folder, "/native/export/pdf": self.window.export_pdf,
+                  "/native/export/open": self.window.export_open}.get(url.path())
+        if native:
+            def answer(error=None, **data):
+                self.reply(job, 400 if error else 200, "application/json", json.dumps({"error": error} if error else data).encode())
+            QTimer.singleShot(0, lambda: native(q, answer))
+            return
         if path.startswith("/native/print?"):
-            q = dict(QUrlQuery(url).queryItems(QUrl.ComponentFormattingOption.FullyDecoded))
             # 저장 위치를 고르는 동안 화면이 기다리지 않도록 먼저 답한다
             QTimer.singleShot(0, lambda: self.reply(job, 200, "application/json", b"{}"))
             QTimer.singleShot(50, lambda: self.window.output(q))
@@ -98,7 +107,10 @@ class Handler(QWebEngineUrlSchemeHandler):
 
         def work():
             try:
-                status, h, data = self.core.call(method, path, headers, body)
+                excel = path == "/native/export/excel"
+                status, h, data = self.core.call(method, "/api/export" if excel else path, headers, body)
+                if excel and status == 200:
+                    status, h, data = self.window.export_excel(data)
                 kind = h.get("Content-Type", "application/octet-stream")
             except Exception as e:
                 print(repr(e), file=sys.stderr) if sys.stderr else None
@@ -151,6 +163,7 @@ class Window(QMainWindow):
     def __init__(self, core):
         super().__init__()
         self.core, self.closing, self.printer = core, False, None
+        self.export_to, self.exporting = None, {}  # 한꺼번에 내보내는 폴더, 저장 중인 PDF와 끝나면 부를 함수
         self.setWindowTitle(f"{TITLE} {VERSION}")
         self.resize(1400, 900)
         self.profile = QWebEngineProfile(self)  # 이름이 없으면 디스크에 아무것도 남기지 않는다
@@ -169,7 +182,7 @@ class Window(QMainWindow):
         """화면이 준비한 출력용 문서를 PDF로 저장하거나 프린터로 보낸다."""
         layout = page_layout(q.get("paper"), q.get("orient"))
         if q.get("to") == "pdf":
-            name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", q.get("name") or "검사기준서")
+            name = safe_name(q.get("name"))
             target, _ = QFileDialog.getSaveFileName(self, "PDF로 저장", str(Path.home() / f"{name}.pdf"), "PDF (*.pdf)")
             if target:
                 self.page.printToPdf(target, layout)
@@ -183,7 +196,53 @@ class Window(QMainWindow):
         else:
             self.printer = None
 
+    # ── 한꺼번에 내보내기 ──
+    def export_folder(self, q, answer):
+        """고른 위치에 새 폴더를 만든다. 항상 새 폴더라서 있던 파일을 덮어쓰지 않는다."""
+        path = QFileDialog.getExistingDirectory(self, "내보낼 위치 선택", str(Path.home()))
+        if not path:
+            return answer(path="")
+        if db.FOLDER in Path(path).parts:
+            return answer(f"'{db.FOLDER}' 안에는 내보낼 수 없습니다. 다른 위치를 선택하세요.")
+        self.export_to = Path(path) / f"{TITLE}_{datetime.now():%Y%m%d_%H%M%S}"
+        try:
+            self.export_to.mkdir()
+        except OSError:
+            return answer("이 위치에 폴더를 만들지 못했습니다. 저장할 수 있는 다른 위치를 선택하세요.")
+        answer(path=str(self.export_to))
+
+    def export_excel(self, data):
+        """작업 스레드에서 부른다. 화면에 보낼 (상태, 머리글, 내용)을 돌려준다."""
+        kind = {"Content-Type": "application/json"}
+        try:
+            (self.export_to / f"{TITLE}.xlsx").write_bytes(data)
+        except OSError:
+            return 400, kind, '{"error":"엑셀 파일을 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인하세요."}'.encode()
+        return 200, kind, b"{}"
+
+    def export_pdf(self, q, answer):
+        """화면이 준비한 출력용 문서를 '품명' 폴더에 저장하고, 다 쓰인 뒤에 답한다."""
+        folder, name = self.export_to / safe_name(q.get("folder")), safe_name(q.get("name"))
+        try:
+            folder.mkdir(exist_ok=True)
+        except OSError:
+            return answer("폴더를 만들지 못했습니다.")
+        target, n = folder / f"{name}.pdf", 1
+        while target.exists():
+            n += 1
+            target = folder / f"{name} ({n}).pdf"
+        self.exporting[target] = answer
+        self.page.printToPdf(str(target), page_layout(q.get("paper"), q.get("orient")))
+
+    def export_open(self, q, answer):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.export_to)))
+        answer()
+
     def pdf_done(self, path, ok):
+        answer = self.exporting.pop(Path(path), None)
+        if answer:
+            answer(None if ok else "PDF를 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인하세요.")
+            return
         if ok:
             self.page.runJavaScript("toast('PDF를 저장했습니다')")
         else:
@@ -229,6 +288,12 @@ class Window(QMainWindow):
             return
         self.closing = True
         self.close()
+
+
+def safe_name(name):
+    """Windows에서도 쓸 수 있는 파일·폴더 이름. 경로가 너무 길어지지 않게 줄인다."""
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name or TITLE)[:80].strip(" .") or "_"
+    return "_" + name if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", name) else name
 
 
 def page_layout(paper, orient):
