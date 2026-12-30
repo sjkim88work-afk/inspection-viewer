@@ -60,6 +60,19 @@ def key(v):
     return "".join(ch for ch in clean(v).casefold() if ch not in "- ._")
 
 
+def cars(v):
+    """쉼표로 적은 적용 차종. 빈칸과 겹치는 것은 뺀다."""
+    out = {}
+    for c in re.split("[,，]", clean(v)):
+        if c.strip():
+            out.setdefault(c.strip().casefold(), c.strip())
+    return list(out.values())
+
+
+def car_set(v):
+    return {c.casefold() for c in cars(v)} or {""}
+
+
 def body():
     d = request.get_json(silent=True)
     if not isinstance(d, dict):
@@ -279,6 +292,22 @@ def login_id(d):
     if not v or len(v.split()) > 1:
         raise Bad("아이디를 공백 없이 입력하세요.")
     return v
+
+
+TAKEN = "같은 품번·차종의 폐지된 기준서가 있습니다. '폐지된 기준서도 보기'에서 찾아 상태를 바꾸세요."
+
+
+def overlapping(part_no, car_model, skip=()):
+    """같은 품번에서 차종이 하나라도 겹치는, 폐지되지 않은 기준서"""
+    want = car_set(car_model)
+    return [r for r in rows("SELECT id,car_model,drawing_id FROM parts WHERE part_no=? AND status<>'폐지' ORDER BY id", part_no)
+            if r["id"] not in skip and want & car_set(r["car_model"])]
+
+
+def no_overlap(v, skip=()):
+    hit = v["status"] != "폐지" and overlapping(v["part_no"], v["car_model"], skip)
+    if hit:
+        raise Bad(f"{v['part_no']}의 다른 기준서와 차종이 겹칩니다: {hit[0]['car_model'] or '차종 미지정'}")
 
 
 def applied(did):
@@ -716,7 +745,7 @@ def create_app(home, folder=None, demo=False):
                          d.drawing_no,r.rev FROM parts p
                          LEFT JOIN drawings d ON d.id=p.drawing_id
                          LEFT JOIN revs r ON r.drawing_id=d.id AND r.is_current=1
-                         ORDER BY p.name,p.car_model,p.part_no"""):
+                         ORDER BY p.name,p.part_no,p.car_model"""):
             if p["status"] == "폐지" and not request.args.get("all"):
                 continue
             hay = "|".join(key(p[k]) for k in ("part_no", "name", "car_model", "drawing_no"))
@@ -822,6 +851,7 @@ def create_app(home, folder=None, demo=False):
         v["safety"], v["status"] = v["safety"] or "해당없음", v["status"] or "사용"
         if not v["part_no"] or not v["name"]:
             raise Bad("품번과 품명은 꼭 입력하세요.")
+        v["car_model"] = ", ".join(cars(v["car_model"]))
         v["drawing_id"] = ref("drawings", d.get("drawing_id"), "도면")
         return v
 
@@ -829,10 +859,11 @@ def create_app(home, folder=None, demo=False):
     @write
     def part_add():
         v = part_values()
+        no_overlap(v)
         try:
             cur = g.con.execute(f"INSERT INTO parts({','.join(v)}) VALUES({','.join('?' * len(v))})", tuple(v.values()))
         except sqlite3.IntegrityError:
-            raise Bad("같은 품번·차종의 기준서가 이미 있습니다.")
+            raise Bad(TAKEN)
         link_material(cur.lastrowid, ref("materials", body().get("material_id"), "밀시트 기준"))
         g.con.commit()
         return jsonify(id=cur.lastrowid)
@@ -844,6 +875,10 @@ def create_app(home, folder=None, demo=False):
         g.con.execute("BEGIN IMMEDIATE")
         old = one("SELECT * FROM parts WHERE id=?", pid)
         version_ok(body(), old)
+        if cars(old["car_model"]) == cars(v["car_model"]):
+            v["car_model"] = old["car_model"]
+        if any(old[k] != v[k] for k in ("part_no", "car_model", "status")):
+            no_overlap(v, [pid])
         change = [f"{PART[k]}: {old[k] or '(없음)'} → {v[k] or '(없음)'}" for k in PART if old[k] != v[k]]
         if old["drawing_id"] != v["drawing_id"]:
             a, b = (one("SELECT drawing_no FROM drawings WHERE id=?", i)["drawing_no"] if i else "(없음)"
@@ -858,11 +893,110 @@ def create_app(home, folder=None, demo=False):
         try:
             g.con.execute(f"UPDATE parts SET version=version+1,{','.join(k + '=?' for k in v)} WHERE id=?", (*v.values(), pid))
         except sqlite3.IntegrityError:
-            raise Bad("같은 품번·차종의 기준서가 이미 있습니다.")
+            raise Bad(TAKEN)
         if change:
             add_history(pid, old["std_rev"], "\n".join(change), "기본정보 변경", g.user["name"])
         g.con.commit()
         return jsonify(ok=True)
+
+    # ── 차종 합치기와 나누기 ──
+    COPIED = {"items": "치수 규격", "item_minors": "소분류", "checks": "외관·재질 등", "daily": "일상점검", "part_material": "밀시트 기준"}
+
+    def content(p):
+        """두 기준서가 같은지 비교할 내용. 적용 차종과 작성자만 뺀다."""
+        out = {t: p[k] for k, t in PART.items() if k not in ("part_no", "car_model")}
+        out |= {"도면": p["drawing_id"], "기준서 개정": p["std_rev"], "승인": p["approver"], "도면 확인 상태": p["checked_rev_id"]}
+        for table, title in COPIED.items():
+            out[title] = sorted(json.dumps({k: v or "" for k, v in r.items() if k != "part_id"}, ensure_ascii=False) for r in added(f"SELECT * FROM {table} WHERE part_id=?", p["id"]))
+        return out
+
+    @app.get("/api/parts/duplicates")
+    def duplicates():
+        """같은 품번을 차종별로 따로 등록한 기준서. same은 합칠 수 있는 것, different는 내용이 달라 못 합치는 것."""
+        groups, same, different = {}, [], []
+        for p in rows("SELECT * FROM parts WHERE status<>'폐지' AND car_model<>'' ORDER BY part_no,id"):
+            groups.setdefault(p["part_no"], []).append(p)
+        for part_no, ps in groups.items():
+            if len(ps) < 2:
+                continue
+            kinds = []
+            for p in ps:
+                c = content(p)
+                kind = next((k for k in kinds if k[0] == c), None)
+                if kind:
+                    kind[1].append(p)
+                else:
+                    kinds.append((c, [p]))
+            same += [dict(part_no=part_no, name=k[0]["name"], parts=[{f: p[f] for f in ("id", "version", "car_model")} for p in k]) for _, k in kinds if len(k) > 1]
+            if len(kinds) > 1:
+                different.append(dict(part_no=part_no, name=ps[0]["name"], cars=[", ".join(p["car_model"] for p in k) for _, k in kinds],
+                                      diff=[t for t in kinds[0][0] if any(k[0][t] != kinds[0][0][t] for k in kinds)]))
+        return jsonify(same=same, different=different)
+
+    @app.post("/api/parts/merge")
+    @write
+    def merge():
+        """내용이 같은 기준서를 첫 번째 것으로 합친다. 나머지는 지우지 않고 폐지로 남긴다."""
+        groups = body().get("groups")
+        if not isinstance(groups, list) or not groups or not all(isinstance(x, list) and all(isinstance(r, dict) for r in x) for x in groups):
+            raise Bad("합칠 기준서를 선택하세요.")
+        g.con.execute("BEGIN IMMEDIATE")
+        for picked in groups:
+            ps = []
+            for r in picked:
+                p = one("SELECT * FROM parts WHERE id=?", r.get("id"))
+                version_ok(r, p)
+                ps.append(p)
+            if len({p["id"] for p in ps}) != len(ps) or len(ps) < 2:
+                raise Bad("합칠 기준서를 두 개 이상 선택하세요.")
+            keep, rest = ps[0], ps[1:]
+            if any(p["part_no"] != keep["part_no"] or p["status"] == "폐지" or not cars(p["car_model"]) or content(p) != content(keep) for p in ps):
+                raise Bad(f"{keep['part_no']}: 내용이 서로 달라 합칠 수 없습니다.")
+            car = ", ".join(cars(",".join(p["car_model"] for p in ps)))
+            no_overlap({**keep, "car_model": car}, [p["id"] for p in ps])
+            for p in rest:
+                g.con.execute("UPDATE parts SET status='폐지',version=version+1 WHERE id=?", (p["id"],))
+                add_history(p["id"], p["std_rev"], f"[{car}] 기준서로 합침", "차종 합치기", g.user["name"])
+            recar(keep, car, f"차종별 기준서 {len(ps)}개를 합침", "차종 합치기")
+        g.con.commit()
+        return jsonify(ok=True)
+
+    def recar(p, car, what, reason):
+        try:
+            g.con.execute("UPDATE parts SET car_model=?,version=version+1 WHERE id=?", (car, p["id"]))
+        except sqlite3.IntegrityError:
+            raise Bad(TAKEN)
+        add_history(p["id"], p["std_rev"], f"차종: {p['car_model']} → {car}\n{what}", reason, g.user["name"])
+
+    def make_room(part_no, car):
+        """폐지된 기준서가 같은 품번·차종 이름을 차지하고 있으면 이름 뒤에 표시를 붙여 비켜 둔다."""
+        g.con.execute("UPDATE parts SET car_model=car_model||' (폐지 '||id||')',version=version+1 WHERE part_no=? AND car_model=? AND status='폐지'", (part_no, car))
+
+    @app.post("/api/parts/<int:pid>/split")
+    @write
+    def split(pid):
+        """고른 차종을 지금 내용 그대로 새 기준서로 떼어 낸다."""
+        d = body()
+        g.con.execute("BEGIN IMMEDIATE")
+        p = one("SELECT * FROM parts WHERE id=?", pid)
+        version_ok(d, p)
+        picked, have = d.get("cars"), cars(p["car_model"])
+        if not isinstance(picked, list) or not picked or not all(x in have for x in picked):
+            raise Bad("나눌 차종을 선택하세요.")
+        new, left = (", ".join(x for x in have if (x in picked) == on) for on in (True, False))
+        if not left:
+            raise Bad("이 기준서에 차종을 하나 이상 남겨 두세요.")
+        make_room(p["part_no"], new)
+        make_room(p["part_no"], left)
+        recar(p, left, f"[{new}] 기준서를 따로 나눔", "차종 나누기")
+        v = {k: x for k, x in p.items() if k != "id"} | {"car_model": new, "version": 0}
+        nid = g.con.execute(f"INSERT INTO parts({','.join(v)}) VALUES({','.join('?' * len(v))})", tuple(v.values())).lastrowid
+        for table in COPIED:
+            cols = ",".join(r["name"] for r in rows(f"PRAGMA table_info({table})") if r["name"] != "part_id")
+            g.con.execute(f"INSERT INTO {table}(part_id,{cols}) SELECT ?,{cols} FROM {table} WHERE part_id=?", (nid, pid))
+        add_history(nid, p["std_rev"], f"[{p['car_model']}] 기준서에서 나눔", "차종 나누기", g.user["name"])
+        g.con.commit()
+        return jsonify(id=nid)
 
     @app.put("/api/parts/<int:pid>/items")
     @write
@@ -983,20 +1117,23 @@ def create_app(home, folder=None, demo=False):
         return dest, pages
 
     def applied_parts():
-        """도면 등록 때 함께 적은 품번·품명·차종. 차종은 쉼표로 여러 개 적을 수 있다."""
+        """도면 등록 때 함께 적은 품번·품명·차종. 한 줄이 기준서 하나이고 차종은 쉼표로 여러 개 적을 수 있다."""
         try:
             raw = json.loads(request.form.get("parts") or "[]")
         except ValueError:
             raw = None
         if not isinstance(raw, list) or not all(isinstance(p, dict) for p in raw):
             raise Bad("잘못된 요청입니다.")
-        out = {}
+        out, seen = [], set()
         for p in raw:
             no, name = clean(p.get("part_no")), clean(p.get("name"))
             if not no or not name:
                 raise Bad("적용 품번과 품명을 모두 입력하세요.")
-            for car in [c.strip() for c in clean(p.get("car_model")).split(",") if c.strip()] or [""]:
-                out[no, car] = name
+            keys = {(no, c) for c in car_set(p.get("car_model"))}
+            if keys & seen:
+                raise Bad(f"{no}의 같은 차종을 두 번 적었습니다.")
+            seen |= keys
+            out.append((no, name, ", ".join(cars(p.get("car_model")))))
         return out
 
     @app.post("/api/drawings")
@@ -1007,18 +1144,24 @@ def create_app(home, folder=None, demo=False):
             raise Bad("도면번호를 입력하세요.")
         try:
             did = g.con.execute("INSERT INTO drawings(drawing_no,title) VALUES(?,?)",
-                                (no, clean(request.form.get("title")) or next(iter(parts.values()), ""))).lastrowid
+                                (no, clean(request.form.get("title")) or (parts[0][1] if parts else ""))).lastrowid
         except sqlite3.IntegrityError:
             raise Bad("이미 등록된 도면번호입니다. 도면 목록에서 '새 리비전'으로 추가하세요.")
-        for (part_no, car), name in parts.items():
-            old = g.con.execute("SELECT id,drawing_id FROM parts WHERE part_no=? AND car_model=?", (part_no, car)).fetchone()
+        for part_no, name, car in parts:
+            hit = overlapping(part_no, car)
+            old = hit[0] if hit else None
+            if old and (len(hit) > 1 or car_set(old["car_model"]) != car_set(car)):
+                raise Bad(f"{part_no}의 기준서가 이미 다른 차종 묶음으로 있습니다: {' / '.join(h['car_model'] or '차종 미지정' for h in hit)}. 적용 차종을 똑같이 적거나, 그 기준서의 '기본정보 수정'에서 차종을 먼저 고치세요.")
             if old and old["drawing_id"]:
                 raise Bad(f"{part_no} {car}은(는) 이미 다른 도면에 연결되어 있습니다. 기준서의 '기본정보 수정'에서 도면을 바꾸세요.")
             if old:
                 g.con.execute("UPDATE parts SET drawing_id=?,version=version+1 WHERE id=?", (did, old["id"]))
                 add_history(old["id"], "", f"도면: (없음) → {no}", "도면 등록", g.user["name"])
             else:
-                g.con.execute("INSERT INTO parts(part_no,name,car_model,drawing_id) VALUES(?,?,?,?)", (part_no, name, car, did))
+                try:
+                    g.con.execute("INSERT INTO parts(part_no,name,car_model,drawing_id) VALUES(?,?,?,?)", (part_no, name, car, did))
+                except sqlite3.IntegrityError:
+                    raise Bad(TAKEN)
         return jsonify(id=did, rev_id=add_rev(did, True, False))
 
     @app.post("/api/drawings/<int:did>/revs")

@@ -474,15 +474,15 @@ def drawing_for(c, parts, no="D-9"):
     return c.post("/api/drawings", data={"drawing_no": no, "rev": "A", "file": (img(), "a.png"), "parts": json.dumps(parts)})
 
 
-def test_drawing_registers_parts_per_car(c):
+def test_drawing_registers_one_part_per_row(c):
     r = drawing_for(c, [{"part_no": "P-1", "name": "스프링", "car_model": "QL, CK,QL"}, {"part_no": "P-2", "name": "스프링", "car_model": ""}])
     assert r.status_code == 200, r.json
     d = c.get("/api/drawings").json[0]
     assert d["title"] == "스프링"
-    assert [(p["part_no"], p["car_model"]) for p in d["parts"]] == [("P-2", ""), ("P-1", "CK"), ("P-1", "QL")]
+    assert [(p["part_no"], p["car_model"]) for p in d["parts"]] == [("P-2", ""), ("P-1", "QL, CK")]
     assert number(c, r.json["rev_id"], [B1], 0).status_code == 200
     n = c.get(f"/api/numbered/{r.json['rev_id']}/0").json
-    assert {p["car_model"] for p in n["parts"]} == {"", "CK", "QL"}
+    assert {p["car_model"] for p in n["parts"]} == {"", "QL, CK"}
 
 
 def test_drawing_links_existing_part_without_drawing(c):
@@ -953,3 +953,112 @@ def test_daily_flags_with_data_made_before(c, share, tmp_path):
     st = db.Store(share, tmp_path / "old"); base, tmp = st.checkout(); con = db.connect(tmp)
     con.execute("DROP TABLE daily"); con.commit(); con.close(); st.publish(base, tmp)
     assert daily(get(c, pid)) == {"1": (False, False)}
+
+
+# ── 한 기준서에 여러 차종 (캐리어오버) ──
+def cars_of(c): return sorted((p["part_no"], p["car_model"]) for p in c.get("/api/parts").json)
+
+
+def filled(c, car, spec="10", **kw):
+    pid = part(c, car_model=car, **kw).json["id"]
+    r = put_spec(c, pid, [{"no": 1, "name": "길이", "spec": spec, "minor": "길이", "supplier": True}], [LOOK])
+    assert r.status_code == 200, r.json
+    return pid
+
+
+def merge(c, *groups):
+    return c.post("/api/parts/merge", json={"groups": [[{"id": i, "version": get(c, i)["version"]} for i in ids] for ids in groups]})
+
+
+def split(c, pid, *cars): return c.post(f"/api/parts/{pid}/split", json={"cars": cars, "version": get(c, pid)["version"]})
+
+
+def test_one_standard_for_many_cars(c):
+    pid = part(c, car_model=" QL,CK , ql，RX").json["id"]
+    assert get(c, pid)["car_model"] == "QL, CK, RX"
+    for q in ("ck", "rx 스프링"):
+        assert [p["id"] for p in c.get("/api/parts", query_string={"q": q}).json] == [pid]
+    assert part(c, car_model="CK, NEW").status_code == 400                # 한 차종이 두 기준서에 들어가면 안 된다
+    other = part(c, car_model="NEW").json["id"]
+    assert edit_part(c, other, car_model="NEW, RX").status_code == 400
+    assert edit_part(c, pid, car_model="QL,CK,RX", note="메모").status_code == 200
+    assert get(c, pid)["history"][0]["change"] == "비고: (없음) → 메모"
+    assert edit_part(c, pid, car_model="QL, CK").status_code == 200
+    assert edit_part(c, other, car_model="NEW, RX").status_code == 200
+
+
+def test_obsolete_standard_cannot_return_to_a_taken_car(c):
+    a = part(c, car_model="QL").json["id"]
+    assert edit_part(c, a, status="폐지").status_code == 200
+    part(c, car_model="QL, CK")
+    assert edit_part(c, a, status="사용").status_code == 400
+    assert edit_part(c, a, note="메모").status_code == 200
+
+
+def test_drawing_does_not_split_or_overlap_cars(c):
+    pid = part(c, part_no="P-1", car_model="QL").json["id"]
+    r = drawing_for(c, [{"part_no": "P-1", "name": "스프링", "car_model": "QL, CK"}])
+    assert r.status_code == 400 and "QL" in r.json["error"]
+    same = {"part_no": "P-2", "name": "스프링", "car_model": "QL"}
+    assert drawing_for(c, [same, same]).status_code == 400
+    edit_part(c, pid, status="폐지")
+    assert drawing_for(c, [{"part_no": "P-1", "name": "스프링", "car_model": "QL"}]).status_code == 400
+    assert c.get("/api/drawings").json == []
+
+
+def test_merge_only_identical(app, c):
+    a, b, x = filled(c, "QL"), filled(c, "CK"), filled(c, "RX", spec="11")
+    sign_image(c); assert sign(c, a).status_code == 200
+    d = c.get("/api/parts/duplicates").json
+    assert [[p["id"] for p in s["parts"]] for s in d["same"]] == [[a, b]]
+    assert d["different"][0]["cars"] == ["QL, CK", "RX"] and d["different"][0]["diff"] == ["치수 규격"]
+    assert merge(c, [a, x]).status_code == 400 and merge(c, [a]).status_code == 400 and merge(c, [a, a]).status_code == 400
+    assert merge(account(app, c, "viewer"), [a, b]).status_code == 403
+    assert cars_of(c) == [("12345-67890", "CK"), ("12345-67890", "QL"), ("12345-67890", "RX")]
+    assert merge(c, [a, b]).status_code == 200
+    p = get(c, a)
+    assert p["car_model"] == "QL, CK" and signed(c, a)["작성"] is None and p["items"][0]["supplier"] is True
+    assert cars_of(c) == [("12345-67890", "QL, CK"), ("12345-67890", "RX")]
+    old = get(c, b)
+    assert old["status"] == "폐지" and old["items"] and "합침" in old["history"][0]["change"]
+    assert c.get("/api/parts/duplicates").json["same"] == []
+
+
+@pytest.mark.parametrize("kw", [{"note": "다름"}, {"safety": "법규-R"}, {"name": "다른 이름"}])
+def test_merge_sees_basic_differences(c, kw):
+    filled(c, "QL"); filled(c, "CK", **kw)
+    assert c.get("/api/parts/duplicates").json["same"] == []
+
+
+def test_merge_rejects_stale_screen(c):
+    a, b = filled(c, "QL"), filled(c, "CK")
+    old = [[{"id": i, "version": get(c, i)["version"]} for i in (a, b)]]
+    put_spec(c, b, [{"no": 1, "name": "길이", "spec": "12"}])
+    assert c.post("/api/parts/merge", json={"groups": old}).status_code == 409
+    for bad in (None, [], [[1]], [[{"id": a}]], "x"):
+        assert c.post("/api/parts/merge", json={"groups": bad}).status_code in (400, 409)
+
+
+def test_split_copies_everything(c):
+    mid = material(c).json["id"]; did = drawing(c).json["id"]
+    a = filled(c, "QL, CK, RX", drawing_id=did, material_id=mid)
+    assert split(c, a).status_code == 400 and split(c, a, "없는차").status_code == 400
+    assert split(c, a, "QL", "CK", "RX").status_code == 400
+    r = split(c, a, "CK"); assert r.status_code == 200, r.json
+    p, n = get(c, a), get(c, r.json["id"])
+    assert (p["car_model"], n["car_model"]) == ("QL, RX", "CK")
+    for k in ("part_no", "name", "items", "checks", "material_id", "drawing_id", "std_rev", "spec_checked"):
+        strip = lambda v: [{f: x for f, x in i.items() if f != "part_id"} for i in v] if isinstance(v, list) else v
+        assert strip(p[k]) == strip(n[k]), k
+    assert "나눔" in p["history"][0]["change"] and "나눔" in n["history"][0]["change"]
+    put_spec(c, n["id"], [{"no": 1, "name": "길이", "spec": "99"}])
+    assert get(c, a)["items"][0]["spec"] == "10"
+
+
+def test_split_after_merge(c):
+    a, b = filled(c, "QL"), filled(c, "CK")
+    for _ in range(2):                                   # 합쳐서 폐지된 기준서가 남아 있어도 몇 번이고 나눌 수 있다
+        assert merge(c, [a, b]).status_code == 200
+        r = split(c, a, "CK"); assert r.status_code == 200, r.json
+        b = r.json["id"]
+        assert cars_of(c) == [("12345-67890", "CK"), ("12345-67890", "QL")]

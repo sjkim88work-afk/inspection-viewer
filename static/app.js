@@ -2,7 +2,7 @@
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const main = $("#main"), dlg = $("#dlg");
-let me = {}, query = "", showAll = false, zoom = 100, dirty = false, seq = 0;
+let me = {}, query = "", carPick = "", showAll = false, zoom = 100, dirty = false, seq = 0;
 
 async function api(url, method = "GET", data) {
   const o = { method };
@@ -132,10 +132,11 @@ async function route() {
 }
 
 const norm = v => String(v ?? "").normalize("NFC").toLowerCase().replace(/[-\s._]/g, "");
+const carsOf = v => String(v ?? "").split(",").map(c => c.trim()).filter(Boolean);
 // 품번·품명이 같으면 차종을 한 줄에 모아 보여준다
 function applied(parts, link) {
   const m = new Map(); parts.forEach(p => { const k = p.part_no + "\n" + p.name; m.set(k, [...(m.get(k) || []), p]); });
-  return `<table class="apply"><thead><tr><th>품번</th><th>품명</th><th>적용 차종</th></tr></thead><tbody>${[...m.values()].map(g => `<tr><td><b>${esc(g[0].part_no)}</b></td><td>${esc(g[0].name)}</td><td>${g.map(p => link ? `<a class="car" href="#/part/${p.id}">${esc(p.car_model || "공용/미지정")}</a>` : `<span class="car">${esc(p.car_model || "공용/미지정")}</span>`).join("")}</td></tr>`).join("") || `<tr><td colspan="3" class="miss">적용 품번이 없습니다. '적용 품번 추가'로 등록하세요.</td></tr>`}</tbody></table>`;
+  return `<table class="apply"><thead><tr><th>품번</th><th>품명</th><th>적용 차종</th></tr></thead><tbody>${[...m.values()].map(g => `<tr><td><b>${esc(g[0].part_no)}</b></td><td>${esc(g[0].name)}</td><td>${g.map(p => { const t = esc(carsOf(p.car_model).join(" · ") || "공용/미지정"); return link ? `<a class="car" href="#/part/${p.id}">${t}</a>` : `<span class="car">${t}</span>`; }).join("")}</td></tr>`).join("") || `<tr><td colspan="3" class="miss">적용 품번이 없습니다. '적용 품번 추가'로 등록하세요.</td></tr>`}</tbody></table>`;
 }
 const two = n => String(n).padStart(2, "0");
 
@@ -144,14 +145,16 @@ async function viewPage(id, my) {
   if (!$(".split")) {
     main.innerHTML = `<div class="split"><aside class="side"><div class="find">
       <input type="search" aria-label="검색" placeholder="품번, 품명, 차종 검색" value="${esc(query)}">
+      <select id="car" aria-label="차종"></select>
       <label class="check"><input type="checkbox" ${showAll ? "checked" : ""}>폐지된 기준서도 보기</label>
-      <button id="add">새 기준서</button></div><div class="list"></div></aside><section class="doc"></section></div>`;
+      <div class="acts" id="tools"><button id="add">새 기준서</button><button id="merge">차종 합치기</button></div></div><div class="list"></div></aside><section class="doc"></section></div>`;
     const s = $("input[type=search]"); let t;
-    s.oninput = () => { query = s.value; clearTimeout(t); t = setTimeout(list, 150); };
+    s.oninput = () => { query = s.value; folds.clear(); clearTimeout(t); t = setTimeout(list, 150); };
     $(".find input[type=checkbox]").onchange = e => { showAll = e.target.checked; list(); };
-    $("#add").onclick = () => editPart(); if (innerWidth > 800) s.focus();
+    $("#car").onchange = e => { carPick = e.target.value; folds.clear(); list(); };
+    $("#merge").onclick = mergeCars; $("#add").onclick = () => editPart(); if (innerWidth > 800) s.focus();
   }
-  $("#add").hidden = !me.edit;
+  $("#tools").hidden = !me.edit;
   await list();
   if (my !== seq) return;
   if (!id) { $(".doc").innerHTML = `<p class="empty">왼쪽에서 검사기준서를 선택하세요.</p>`; return; }
@@ -159,15 +162,22 @@ async function viewPage(id, my) {
   if (my === seq) paintPart(p);
 }
 let lseq = 0;
+const folds = new Map(); // 사용자가 직접 펴거나 접은 품명
 async function list() {
   const my = ++lseq, box = $(".list");
   try {
     const r = await api(`/api/parts?q=${encodeURIComponent(query)}${showAll ? "&all=1" : ""}`);
     if (my !== lseq || !box.isConnected) return;
     const cur = location.hash.split("/")[2];
-    box.innerHTML = r.map(p => `<a href="#/part/${p.id}" class="${String(p.id) === cur ? "on" : ""}"><b><span>${esc(p.name)}</span><span>${esc(p.car_model)}</span></b>
-      ${esc(p.part_no)}<br><small>도면 Rev ${esc(p.rev || "-")}${p.status !== "사용" ? " · " + esc(p.status) : ""}</small></a>`).join("")
-      || `<p class="empty">${query ? "검색 결과가 없습니다." : "등록된 검사기준서가 없습니다."}</p>`;
+    const cars = [...new Set([...r.flatMap(p => carsOf(p.car_model)), carPick])].filter(Boolean).sort();
+    $("#car").innerHTML = opt([["", "모든 차종"], ...cars], carPick);
+    const shown = r.filter(p => !carPick || carsOf(p.car_model).includes(carPick)), names = new Map();
+    shown.forEach(p => { const k = norm(p.name); names.set(k, [...(names.get(k) || []), p]); });
+    // 찾는 중이거나 수가 적으면 펴서, 많으면 접어서 보여준다
+    const wide = !!query.trim() || !!carPick || shown.length <= 30;
+    box.innerHTML = [...names].map(([k, ps]) => `<details data-k="${esc(k)}" ${folds.get(k) ?? (wide || ps.some(p => String(p.id) === cur)) ? "open" : ""}><summary>${esc(ps[0].name)} <span class="sub">${ps.length}</span></summary>${ps.map(p => `<a href="#/part/${p.id}" class="${String(p.id) === cur ? "on" : ""}"><b><span>${esc(p.part_no)}</span><small>Rev ${esc(p.rev || "-")}${p.status !== "사용" ? " · " + esc(p.status) : ""}</small></b><small>${esc(carsOf(p.car_model).join(" · ") || "차종 미지정")}</small></a>`).join("")}</details>`).join("")
+      || `<p class="empty">${query || carPick ? "검색 결과가 없습니다." : "등록된 검사기준서가 없습니다."}</p>`;
+    $$("summary", box).forEach(s => s.onclick = () => folds.set(s.parentNode.dataset.k, !s.parentNode.open));
   } catch (e) { if (my === lseq) box.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
 }
 const sheets = (rev, bals) => Array.from({ length: rev.pages }, (_, i) => `<div class="pg" data-page="${i + 1}"><img src="/pages/${rev.folder}/${i + 1}.png" alt="도면 ${i + 1}쪽" draggable="false">${bals.filter(b => b.page === i + 1).map(bal).join("")}</div>`).join("");
@@ -220,12 +230,12 @@ function paintPart(p, revId) {
   if (extra.length && (p.items.length || p.checks.length)) warns.push(["", `도면에는 있지만 규격표에 없는 번호: ${extra.join(", ")}`]);
   doc.innerHTML = `
   <div class="card"><div class="head"><h1>${esc(p.name)} <span class="sub">${esc(p.car_model)}</span></h1><div class="acts">
-    ${me.edit ? `<button id="ep">기본정보 수정</button><button id="ei">규격 수정</button>` : ""}<button id="pr" class="main">출력</button></div></div>
+    ${me.edit ? `<button id="ep">기본정보 수정</button><button id="ei">규격 수정</button>${carsOf(p.car_model).length > 1 ? `<button id="sp">차종 나누기</button>` : ""}` : ""}<button id="pr" class="main">출력</button></div></div>
    <dl class="meta"><div><dt>품번</dt><dd>${esc(p.part_no)}</dd></div><div><dt>도면번호</dt><dd>${esc(d?.drawing_no || "-")}</dd></div>
     <div><dt>도면 리비전</dt><dd>${rev ? `${esc(rev.rev)}${rev.is_current ? "" : " (구버전)"} ${esc(rev.rev_date)}` : "-"}</dd></div><div><dt>넘버링 도면</dt><dd>${rev?.numberings.length ? `${esc(rev.rev)}-${two(rev.numberings[0].num)}` : "-"}</dd></div><div><dt>기준서 개정</dt><dd>${esc(p.std_rev || "-")}</dd></div>
     <div><dt>안전특성</dt><dd>${esc(p.safety)}</dd></div>
     <div><dt>작성 / 승인</dt><dd>${esc(p.author || "-")} / ${esc(p.approver || "-")}</dd></div>${p.note ? `<div><dt>비고</dt><dd>${esc(p.note)}</dd></div>` : ""}</dl>
-   ${p.variants.length > 1 ? `<div class="cars"><span class="sub">같은 도면을 쓰는 차종</span>${p.variants.map(v => `<a href="#/part/${v.id}" class="${v.id === p.id ? "on" : ""}">${esc(v.car_model || v.part_no)}</a>`).join("")}</div>` : ""}</div>
+   ${p.variants.length > 1 ? `<div class="cars"><span class="sub">같은 도면을 쓰는 기준서</span>${p.variants.map(v => `<a href="#/part/${v.id}" class="${v.id === p.id ? "on" : ""}">${esc(v.part_no)} ${esc(v.car_model)}</a>`).join("")}</div>` : ""}</div>
   ${warns.map(([c, t]) => `<div class="warn ${c}">${esc(t)}</div>`).join("")}
   <div class="card">${rev ? `<div class="tools"><select aria-label="도면 리비전">${d.revs.map(r => `<option value="${r.id}" ${r === rev ? "selected" : ""}>Rev ${esc(r.rev)}${r.is_current ? " (현재)" : " (구버전)"}</option>`).join("")}</select>
      ${zoomTools}<span class="gap"></span>${me.edit ? `<button id="eb">번호 넣기</button>` : ""}${rev.numberings.length ? `<a href="/numbered/${rev.id}/${rev.numberings[0].num}.pdf">넘버링 도면 PDF</a>` : ""}</div>
@@ -252,7 +262,7 @@ function paintPart(p, revId) {
     try { await api(`/api/parts/${p.id}/sign`, "PUT", { slot: b.dataset.sign, on, stamp: p.stamp }); toast(on ? "결재했습니다" : "결재를 취소했습니다"); } catch (e) { toast(e.message); }
     await route(); });
   if (rev) { setupZoom(doc); $(".tools select", doc).onchange = e => paintPart(p, +e.target.value); }
-  if (me.edit) { $("#ep").onclick = () => editPart(p); $("#ei").onclick = () => editItems(p, rev); if (rev) $("#eb").onclick = () => location.hash = `#/balloons/${rev.id}`; }
+  if (me.edit) { $("#ep").onclick = () => editPart(p); if ($("#sp")) $("#sp").onclick = () => splitCars(p); $("#ei").onclick = () => editItems(p, rev); if (rev) $("#eb").onclick = () => location.hash = `#/balloons/${rev.id}`; }
 }
 
 // ── 결재란·출력 ──
@@ -290,7 +300,7 @@ function output(shown, rev) {
       const p = await api(`/api/parts/${shown.id}`), r = p.drawing && (p.drawing.revs.find(x => x.id === rev?.id) || p.drawing.revs[0]);
       if (JSON.stringify(p) !== painted) { paintPart(p, r?.id); throw Error("그 사이 내용이 바뀌어 화면을 새로 고쳤습니다. 확인한 뒤 다시 출력하세요."); }
       await buildPaper(p, r, paper, orient, v.hist);
-      const name = ["수입검사기준서", p.part_no, p.car_model, p.std_rev && `개정${p.std_rev}`].filter(Boolean).join("_");
+      const name = ["수입검사기준서", p.part_no, carsOf(p.car_model).length > 1 ? `${carsOf(p.car_model)[0]} 외 ${carsOf(p.car_model).length - 1}` : p.car_model, p.std_rev && `개정${p.std_rev}`].filter(Boolean).join("_");
       await api(`/native/print?${new URLSearchParams({ to: kind, paper, orient, name })}`);
     }, { submit: "PDF로 저장" });
   $("button.main", f).insertAdjacentHTML("afterend", `<button type="button" id="toprinter">프린터로 인쇄</button>`);
@@ -338,19 +348,37 @@ async function editPart(p = {}) {
   const got = await Promise.all([api("/api/drawings"), api("/api/materials")]).catch(e => toast(e.message));
   if (!got) return;
   const [ds, ms] = got;
-  form(p.id ? "기본정보 수정" : "새 수입검사기준서", `<div class="two">${inp("품번", "part_no", p.part_no, "required")}${inp("차종", "car_model", p.car_model)}</div>${inp("품명", "name", p.name, "required")}
+  form(p.id ? "기본정보 수정" : "새 수입검사기준서", `<div class="two">${inp("품번", "part_no", p.part_no, "required")}${inp("적용 차종 (여러 개는 쉼표로)", "car_model", p.car_model, 'placeholder="예: QL, CK"')}</div>${inp("품명", "name", p.name, "required")}
    <label>도면<select name="drawing_id">${opt([["", "선택 안 함"], ...ds.map(d => [d.id, `${d.drawing_no} ${d.title}`])], p.drawing_id)}</select></label>
    <label>밀시트 기준 (재질)<select name="material_id">${opt([["", "선택 안 함"], ...ms.map(m => [m.id, `${m.name} ${m.spec_no}`])], p.material_id)}</select></label>
    <div class="two"><label>안전특성<select name="safety">${opt(["해당없음", "안전-S", "법규-R", "중요-C"], p.safety)}</select></label><label>상태<select name="status">${opt(["사용", "작성중", "폐지"], p.status)}</select></label></div>${inp("비고", "note", p.note)}`,
     async f => { const r = await api(p.id ? `/api/parts/${p.id}` : "/api/parts", p.id ? "PUT" : "POST", { ...vals(f), version: p.version }); toast("저장했습니다"); const h = `#/part/${p.id || r.id}`; if (location.hash === h) await route(); else location.hash = h; });
 }
 
+// 같은 품번을 차종별로 따로 등록한 기준서 중 내용이 같은 것만 골라 합친다
+async function mergeCars() {
+  const d = await api("/api/parts/duplicates").catch(e => toast(e.message));
+  if (!d) return;
+  const no = d.different.map(x => `<li><b>${esc(x.part_no)}</b> ${esc(x.name)}: ${x.cars.map(esc).join(" / ")} <span class="sub">다른 부분: ${x.diff.map(esc).join(", ")}</span></li>`).join("");
+  const f = form("차종 합치기", `<p class="sub" style="margin:0">같은 품번을 차종별로 따로 등록한 기준서 중 <b>내용이 완전히 같은 것</b>입니다. 고른 것만 기준서 하나로 합칩니다.</p>
+   ${d.same.map((s, i) => `<label class="check"><input type="checkbox" name="pick" value="${i}"><span><b>${esc(s.part_no)}</b> ${esc(s.name)}<br><small>${s.parts.map(p => esc(p.car_model)).join(" + ")}</small></span></label>`).join("") || `<p class="empty">합칠 수 있는 기준서가 없습니다.</p>`}
+   ${d.same.length ? `<p class="sub" style="margin:0">합친 기준서는 결재를 다시 받아야 합니다. 합쳐진 나머지는 지워지지 않고 '폐지'로 남습니다.</p>` : ""}
+   ${no ? `<details><summary>내용이 달라 합칠 수 없는 품번 ${d.different.length}개</summary><ul>${no}</ul></details>` : ""}`,
+    async f => {
+      const groups = $$("[name=pick]:checked", f).map(e => d.same[e.value].parts);
+      if (!groups.length) throw Error("합칠 기준서를 선택하세요.");
+      await api("/api/parts/merge", "POST", { groups }); toast(`${groups.length}개 품번을 합쳤습니다`); await route(); }, { wide: true, submit: "고른 것 합치기" });
+  $("button.main", f).hidden = !d.same.length;
+}
+const splitCars = p => form("차종 나누기", `<p class="sub" style="margin:0">고른 차종을 지금 규격 그대로 <b>새 기준서</b>로 나눕니다. 나눈 뒤에는 따로 고칠 수 있고, 두 기준서 모두 결재를 다시 받아야 합니다.</p>${carsOf(p.car_model).map(c => `<label class="check"><input type="checkbox" name="pick" value="${esc(c)}">${esc(c)}</label>`).join("")}`,
+  async f => { const r = await api(`/api/parts/${p.id}/split`, "POST", { cars: $$("[name=pick]:checked", f).map(e => e.value), version: p.version }); toast("새 기준서로 나눴습니다"); location.hash = `#/part/${r.id}`; }, { submit: "나누기" });
+
 const MINORS = { [DIMS]: ["길이", "외경", "내경", "두께", "각도", "하중", "경도"], 외관: ["표면", "색상", "표시", "포장"], 재질: ["밀시트", "경도", "조직", "도금"] };
 function editItems(p, rev) {
   const first = !p.items.length && !p.checks.length, majors = [DIMS, ...p.majors];
   const start = m => m !== DIMS ? p.checks.filter(c => c.major === m) : p.items.length ? p.items : (rev?.balloons || []).map(b => ({ no: b.no }));
   const row = (m, i = {}) => `<tr><td>${m === DIMS ? `<input name="no" value="${esc(i.no)}" inputmode="numeric" aria-label="번호" style="min-width:50px">` : `<span class="sub">자동</span>`}</td><td><input name="minor" value="${esc(i.minor)}" list="mn${majors.indexOf(m)}" aria-label="소분류"></td>${COLS.map(([k, t]) => `<td>${k === "kind" ? `<select name="kind" aria-label="구분">${opt(["", "S", "C", "일반"], i.kind)}</select>` : `<input name="${k}" aria-label="${t}" value="${esc(i[k])}">`}</td>`).join("")}${DAILY.map(([k, t]) => `<td class="yes"><input type="checkbox" name="${k}" aria-label="${t} 일상점검" ${i[k] ? "checked" : ""}></td>`).join("")}<td><button type="button" class="danger" data-del>삭제</button></td></tr>`;
-  const f = form(`규격 수정: ${p.name} ${p.car_model}`, `${p.spec_checked ? "" : `<p class="warn">현재 도면과 규격을 비교하세요. 바뀐 값이 없으면 그대로 저장해도 확인한 것으로 기록됩니다.</p>`}
+  const f = form(`규격 수정: ${p.name} ${p.car_model}`, `${carsOf(p.car_model).length > 1 ? `<p class="warn">여기서 고치면 적용 차종 ${carsOf(p.car_model).length}개에 모두 적용됩니다. 한 차종만 다르면 먼저 <b>차종 나누기</b>를 하세요.</p>` : ""}${p.spec_checked ? "" : `<p class="warn">현재 도면과 규격을 비교하세요. 바뀐 값이 없으면 그대로 저장해도 확인한 것으로 기록됩니다.</p>`}
    <p class="sub" style="margin:0">DIM'S는 도면 번호와 연결됩니다. 나머지는 번호가 자동으로 붙습니다 (예: 외관-1).</p>
    <div class="tw"><table class="edit"><thead><tr><th>No</th><th>소분류</th>${COLS.map(c => `<th>${c[1]}</th>`).join("")}${DAILY.map(d => `<th class="yes">${d[1]}<br>일상점검</th>`).join("")}<th></th></tr></thead>${majors.map((m, n) => `<tbody data-major="${n}"><tr class="major"><th colspan="${COLS.length + 5}">${esc(m)} <button type="button" data-more="${n}">항목 추가</button></th></tr>${start(m).map(i => row(m, i)).join("")}</tbody>`).join("")}</table></div>
    ${majors.map((m, n) => `<datalist id="mn${n}">${(MINORS[m] || []).map(x => `<option value="${x}">`).join("")}</datalist>`).join("")}
@@ -428,8 +456,8 @@ async function balloonPage(rid, my) {
 const revFields = `<div class="two">${inp("리비전", "rev", "", "required")}${inp("개정일", "rev_date", "", 'type="date"')}</div>${inp("개정 내용", "note")}<label>도면 파일 (PDF, TIF, PNG, JPG)<input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff" required></label>`;
 async function drawingsPage(my) {
   const ds = await api("/api/drawings"); if (my !== seq) return;
-  main.innerHTML = `<div class="page"><div class="tools"><input type="search" id="df" placeholder="도면번호, 품번, 품명 검색" aria-label="도면 검색" style="max-width:320px"><select id="dc" aria-label="차종">${opt([["", "모든 차종"], ...[...new Set(ds.flatMap(d => d.parts.map(p => p.car_model)))].filter(Boolean).sort()])}</select><span class="gap"></span>${me.edit ? `<button id="nd" class="main">도면 등록</button>` : ""}</div>
-  ${ds.map(d => `<div class="card" data-s="${esc([d.drawing_no, d.title, ...d.parts.flatMap(p => [p.part_no, p.name, p.car_model])].map(norm).join("|"))}" data-c="${esc(JSON.stringify(d.parts.map(p => p.car_model)))}"><div class="head"><h2 style="margin-right:auto">${esc(d.drawing_no)} <span class="tag">Rev ${esc(d.revs[0].rev)}</span></h2>${me.edit ? `<button data-add="${d.id}">적용 품번 추가</button><button data-rev="${d.id}">새 리비전</button>` : ""}</div>
+  main.innerHTML = `<div class="page"><div class="tools"><input type="search" id="df" placeholder="도면번호, 품번, 품명 검색" aria-label="도면 검색" style="max-width:320px"><select id="dc" aria-label="차종">${opt([["", "모든 차종"], ...[...new Set(ds.flatMap(d => d.parts.flatMap(p => carsOf(p.car_model))))].sort()])}</select><span class="gap"></span>${me.edit ? `<button id="nd" class="main">도면 등록</button>` : ""}</div>
+  ${ds.map(d => `<div class="card" data-s="${esc([d.drawing_no, d.title, ...d.parts.flatMap(p => [p.part_no, p.name, p.car_model])].map(norm).join("|"))}" data-c="${esc(JSON.stringify(d.parts.flatMap(p => carsOf(p.car_model))))}"><div class="head"><h2 style="margin-right:auto">${esc(d.drawing_no)} <span class="tag">Rev ${esc(d.revs[0].rev)}</span></h2>${me.edit ? `<button data-add="${d.id}">적용 품번 추가</button><button data-rev="${d.id}">새 리비전</button>` : ""}</div>
    ${applied(d.parts, true)}
    ${d.revs.map(r => { const n = r.numberings[0]; return `<div class="rev ${r.is_current ? "" : "past"}"><h3>Rev ${esc(r.rev)} <span class="sub">${r.is_current ? "현재 적용" : "구버전"} ${esc(r.rev_date)} ${esc(r.note)}</span>${me.edit && !r.is_current ? `<button data-cur="${r.id}" data-name="${esc(r.rev)}">현재 적용으로</button>` : ""}</h3>
     ${me.edit ? `<div class="doc-row"><b>원본 도면</b><span>${esc(r.filename)} <span class="sub">${r.pages}쪽</span></span><div class="acts"><a class="btn" href="/files/${r.id}">원본 저장</a></div></div>` : ""}
@@ -447,7 +475,7 @@ async function drawingsPage(my) {
   $("#nd").onclick = () => {
     const row = `<tr><td><input data-k="part_no" aria-label="품번" placeholder="품번"></td><td><input data-k="name" aria-label="품명" placeholder="품명"></td><td><input data-k="car_model" aria-label="적용 차종" placeholder="예: QL, CK"></td><td><button type="button" class="danger" data-del>삭제</button></td></tr>`;
     const f = form("도면 등록", `${inp("도면번호", "drawing_no", "", "required")}
-      <div><h2 style="margin:0 0 6px">적용 품번</h2><table class="edit"><thead><tr><th>품번</th><th>품명</th><th>적용 차종 (여러 개는 쉼표로)</th><th></th></tr></thead><tbody>${row}</tbody></table><p class="sub" style="margin:6px 0">차종마다 규격을 따로 관리할 수 있도록 차종별 기준서가 만들어집니다.</p><button type="button" id="more">품번 추가</button></div>${revFields}`,
+      <div><h2 style="margin:0 0 6px">적용 품번</h2><table class="edit"><thead><tr><th>품번</th><th>품명</th><th>적용 차종 (여러 개는 쉼표로)</th><th></th></tr></thead><tbody>${row}</tbody></table><p class="sub" style="margin:6px 0">한 줄에 기준서가 하나씩 만들어집니다. 규격이 같은 차종은 한 줄에 함께 적고, 규격이 다른 차종은 줄을 나누어 적으세요.</p><button type="button" id="more">품번 추가</button></div>${revFields}`,
       async f => {
         const fd = new FormData(f), parts = $$("tbody tr", f).map(tr => Object.fromEntries($$("input", tr).map(i => [i.dataset.k, i.value.trim()]))).filter(p => Object.values(p).some(Boolean));
         if (!parts.length) throw Error("적용 품번과 품명을 입력하세요.");
