@@ -1062,3 +1062,48 @@ def test_split_after_merge(c):
         r = split(c, a, "CK"); assert r.status_code == 200, r.json
         b = r.json["id"]
         assert cars_of(c) == [("12345-67890", "CK"), ("12345-67890", "QL")]
+
+
+# ── 한꺼번에 내보내기 ──
+def exported(c, *ids):
+    from openpyxl import load_workbook
+    r = c.post("/api/export", json={"ids": list(ids)}); assert r.status_code == 200, r.get_data(as_text=True)
+    return load_workbook(io.BytesIO(r.data))
+
+
+def table(wb, title): return [list(r) for r in wb[title].iter_rows(values_only=True)]
+
+
+def test_export_excel(c):
+    mid = material(c).json["id"]; did = drawing(c, no="=D-1").json["id"]
+    a = filled(c, "QL, CK", part_no="00123", drawing_id=did, material_id=mid)
+    b = part(c, car_model="RX", part_no="B-2").json["id"]
+    r = put_spec(c, a, [{"no": 1, "name": "=1+1", "spec": "10\x01 ±0.5", "lower": "9.50", "upper": "10.5", "supplier": True}, {"no": 2, "name": "각도", "lower": "-3", "upper": "007"}])
+    assert r.status_code == 200, r.json
+    wb = exported(c, a, b, a)
+    assert wb.sheetnames == ["기준서 목록", "검사 항목", "밀시트 기준", "개정 이력", "안내"]
+    rows = table(wb, "기준서 목록")
+    assert [r[:3] for r in rows[1:]] == [["00123", "압축 스프링", "QL, CK"], ["B-2", "압축 스프링", "RX"]]
+    assert rows[1][4:6] == ["=D-1", "A"] and "작성: -" in rows[1][14]
+    ws = wb["검사 항목"]; items = [dict(zip(table(wb, "검사 항목")[0], r)) for r in table(wb, "검사 항목")[1:]]
+    assert [(i["대분류"], i["번호"]) for i in items] == [("DIM'S", 1), ("DIM'S", 2), ("외관", "외관-1")]
+    assert (items[0]["항목"], items[0]["규격"], items[0]["하한"], items[0]["상한"], items[0]["협력사 일상점검"], items[0]["당사 일상점검"]) == ("=1+1", "10 ±0.5", 9.5, 10.5, "○", None)
+    assert (items[1]["하한"], items[1]["상한"]) == (-3, "007")
+    assert ws["J2"].number_format == "0.00" and not any(x.data_type == "f" for s in wb for r in s.iter_rows() for x in r)
+    assert [r[4] for r in table(wb, "밀시트 기준")[1:]] == ["C", "인장강도"] and table(wb, "밀시트 기준")[1][9] == "00123"
+    assert len(table(wb, "개정 이력")) == 1 + len(get(c, a)["history"]) + len(get(c, b)["history"])
+
+
+def test_export_needs_editor_and_valid_ids(app, c):
+    a = filled(c, "QL")
+    assert account(app, c, "viewer").post("/api/export", json={"ids": [a]}).status_code == 403
+    assert account(app, c, "editor", login="user2").post("/api/export", json={"ids": [a]}).status_code == 200
+    for bad in (None, [], "x", ["1"], [True]):
+        assert c.post("/api/export", json={"ids": bad}).status_code == 400
+    assert c.post("/api/export", json={"ids": [999]}).status_code == 404
+
+
+@pytest.mark.parametrize("name, want", [("a/b:c*?", "a_b_c__"), ("끝. ", "끝"), ("CON", "_CON"), ("nul.x", "_nul.x"), ("..", "_"), ("../위", "_위"), ("가" * 200, "가" * 80)])
+def test_safe_names(name, want):
+    from run import safe_name
+    assert safe_name(name) == want

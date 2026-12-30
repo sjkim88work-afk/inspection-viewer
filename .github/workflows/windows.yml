@@ -39,6 +39,7 @@ jobs:
           python tests/upload_window.py 10 40
           python tests/upload_window.py 3 20 tif
           python tests/print_window.py
+          python tests/export_window.py
       - name: 실행파일 만들기 (실행 확인 포함)
         run: python build.py "$env:RUNNER_TEMP\build"
       - name: 버전 정보 확인

@@ -15,7 +15,7 @@ async function api(url, method = "GET", data) {
     o.headers = { "Content-Type": data instanceof FormData ? m.headers.get("Content-Type") : "application/json", "X-Body-Size": o.body.byteLength };
   }
   let r;
-  try { r = await fetch(url, { ...o, signal: AbortSignal.timeout(method === "GET" ? 25000 : 120000) }); } catch { throw Error("응답이 없습니다. 네트워크 폴더에 연결되는지 확인하세요."); }
+  try { r = await fetch(url, { ...o, signal: AbortSignal.timeout(url.startsWith("/native/") ? 1800000 : method === "GET" ? 25000 : 120000) }); } catch { throw Error("응답이 없습니다. 네트워크 폴더에 연결되는지 확인하세요."); }
   const j = await r.json().catch(() => ({ error: "응답을 읽지 못했습니다." }));
   if (j.error) { if (j.status === 401 && url !== "/api/login") setTimeout(start); throw Error(j.error); }
   return j;
@@ -147,12 +147,12 @@ async function viewPage(id, my) {
       <input type="search" aria-label="검색" placeholder="품번, 품명, 차종 검색" value="${esc(query)}">
       <select id="car" aria-label="차종"></select>
       <label class="check"><input type="checkbox" ${showAll ? "checked" : ""}>폐지된 기준서도 보기</label>
-      <div class="acts" id="tools"><button id="add">새 기준서</button><button id="merge">차종 합치기</button></div></div><div class="list"></div></aside><section class="doc"></section></div>`;
+      <div class="acts" id="tools"><button id="add">새 기준서</button><button id="merge">차종 합치기</button><button id="exp">내보내기</button></div></div><div class="list"></div></aside><section class="doc"></section></div>`;
     const s = $("input[type=search]"); let t;
     s.oninput = () => { query = s.value; folds.clear(); clearTimeout(t); t = setTimeout(list, 150); };
     $(".find input[type=checkbox]").onchange = e => { showAll = e.target.checked; list(); };
     $("#car").onchange = e => { carPick = e.target.value; folds.clear(); list(); };
-    $("#merge").onclick = mergeCars; $("#add").onclick = () => editPart(); if (innerWidth > 800) s.focus();
+    $("#merge").onclick = mergeCars; $("#exp").onclick = exportAll; $("#add").onclick = () => editPart(); if (innerWidth > 800) s.focus();
   }
   $("#tools").hidden = !me.edit;
   await list();
@@ -161,7 +161,7 @@ async function viewPage(id, my) {
   const p = await api(`/api/parts/${id}`);
   if (my === seq) paintPart(p);
 }
-let lseq = 0;
+let lseq = 0, listed = []; // listed: 지금 목록에 보이는 기준서
 const folds = new Map(); // 사용자가 직접 펴거나 접은 품명
 async function list() {
   const my = ++lseq, box = $(".list");
@@ -173,6 +173,7 @@ async function list() {
     $("#car").innerHTML = opt([["", "모든 차종"], ...cars], carPick);
     const shown = r.filter(p => !carPick || carsOf(p.car_model).includes(carPick)), names = new Map();
     shown.forEach(p => { const k = norm(p.name); names.set(k, [...(names.get(k) || []), p]); });
+    listed = shown;
     // 찾는 중이거나 수가 적으면 펴서, 많으면 접어서 보여준다
     const wide = !!query.trim() || !!carPick || shown.length <= 30;
     box.innerHTML = [...names].map(([k, ps]) => `<details data-k="${esc(k)}" ${folds.get(k) ?? (wide || ps.some(p => String(p.id) === cur)) ? "open" : ""}><summary>${esc(ps[0].name)} <span class="sub">${ps.length}</span></summary>${ps.map(p => `<a href="#/part/${p.id}" class="${String(p.id) === cur ? "on" : ""}"><b><span>${esc(p.part_no)}</span><small>Rev ${esc(p.rev || "-")}${p.status !== "사용" ? " · " + esc(p.status) : ""}</small></b><small>${esc(carsOf(p.car_model).join(" · ") || "차종 미지정")}</small></a>`).join("")}</details>`).join("")
@@ -292,6 +293,42 @@ async function buildPaper(p, rev, paper, orient, hist) {
   // 도면이 다 불려오기 전에 출력하면 빈 종이가 나온다
   await Promise.all($$("img", box).map(i => i.decode())).catch(() => { throw Error("도면을 불러오지 못했습니다. 네트워크 연결을 확인하세요."); });
 }
+const fileName = p => { const c = carsOf(p.car_model); return ["수입검사기준서", p.part_no, c.length > 1 ? `${c[0]} 외 ${c.length - 1}` : p.car_model, p.std_rev && `개정${p.std_rev}`, p.status !== "사용" && p.status].filter(Boolean).join("_"); };
+// 지금 목록에 보이는 기준서를 엑셀 하나와 품명별 PDF로 저장한다
+async function exportAll() {
+  const ps = [...listed], picked = [query.trim() && `검색어 '${query.trim()}'`, carPick && `차종 ${carPick}`, showAll && "폐지 포함"].filter(Boolean).join(", ");
+  if (!ps.length) return toast("목록에 내보낼 기준서가 없습니다");
+  const s = await api("/api/settings").catch(e => toast(e.message)); if (!s) return;
+  let stop = false;
+  const f = form("한꺼번에 내보내기", `<p style="margin:0">지금 왼쪽 목록에 있는 <b>기준서 ${ps.length}개</b>를 내보냅니다.<br><span class="sub">${picked ? esc(picked) : "일부만 내보내려면 먼저 목록에서 차종을 고르거나 검색하세요."}</span></p>
+    <label class="check"><input type="checkbox" name="excel" checked>엑셀 (목록, 검사 항목, 밀시트 기준, 개정 이력)</label>
+    <label class="check"><input type="checkbox" name="pdf" checked>PDF (품명별 폴더에 기준서마다 하나씩)</label>
+    <label>PDF 용지<select name="page">${opt(PAPERS, `${s.paper}-${s.orient}`)}</select></label>
+    <label class="check"><input type="checkbox" name="hist">PDF에 개정 이력도 넣기</label><p id="prog" role="status" style="margin:0"></p>`, async f => {
+      const el = f.elements, excel = el.excel.checked, pdf = el.pdf.checked, hist = el.hist.checked, [paper, orient] = el.page.value.split("-");
+      if (!excel && !pdf) throw Error("엑셀과 PDF 중 하나는 선택하세요.");
+      const { path } = await api("/native/export/folder", "POST");
+      if (!path) throw Error("내보낼 위치를 선택하지 않았습니다.");
+      const prog = $("#prog", f), x = $("[data-x]", f), bad = []; let done = 0;
+      stop = false; x.textContent = "중지"; x.onclick = () => { stop = true; prog.textContent = "중지하는 중…"; }; dlg.oncancel = e => { e.preventDefault(); x.onclick(); };
+      try {
+        if (excel) { prog.textContent = "엑셀을 만드는 중…"; await api("/native/export/excel", "POST", { ids: ps.map(p => p.id) }); }
+        for (const [i, { id, part_no, name }] of (pdf ? ps : []).entries()) {
+          if (stop) break;
+          prog.textContent = `PDF ${i + 1} / ${ps.length}: ${part_no} ${name}`;
+          try {
+            const p = await api(`/api/parts/${id}`);
+            await buildPaper(p, p.drawing && p.drawing.revs[0], paper, orient, hist);
+            await api(`/native/export/pdf?${new URLSearchParams({ paper, orient, folder: p.name, name: fileName(p) })}`, "POST"); done++;
+          } catch (e) { bad.push(`${part_no} ${name}: ${e.message}`); }
+        }
+      } finally { dlg.oncancel = null; x.textContent = "취소"; x.onclick = () => dlg.close(); prog.textContent = ""; $("#paper").innerHTML = ""; }
+      setTimeout(() => {
+        dlg.className = ""; dlg.innerHTML = `<h2>${stop ? "내보내기를 중지했습니다" : bad.length ? "일부를 내보내지 못했습니다" : "내보내기를 마쳤습니다"}</h2><p>${[excel && "엑셀 1개", pdf && `PDF ${done}개 (전체 ${ps.length}개)`].filter(Boolean).join(", ")}를 저장했습니다.</p><p class="sub" style="overflow-wrap:anywhere">${esc(path)}</p>
+          ${bad.length ? `<p class="err">저장하지 못한 PDF ${bad.length}개</p><ul>${bad.map(b => `<li>${esc(b)}</li>`).join("")}</ul>` : ""}<div class="acts"><button class="main" id="opendir">폴더 열기</button><button data-x>닫기</button></div>`;
+        $("#opendir").onclick = () => api("/native/export/open", "POST").catch(e => toast(e.message)); $("[data-x]", dlg).onclick = () => dlg.close(); dlg.showModal(); });
+    }, { submit: "위치를 고르고 내보내기" });
+}
 function output(shown, rev) {
   let to = "pdf";
   const f = form("수입검사기준서 출력", `<label>용지<select name="page">${opt(PAPERS, `${shown.print.paper}-${shown.print.orient}`)}</select></label>
@@ -300,8 +337,7 @@ function output(shown, rev) {
       const p = await api(`/api/parts/${shown.id}`), r = p.drawing && (p.drawing.revs.find(x => x.id === rev?.id) || p.drawing.revs[0]);
       if (JSON.stringify(p) !== painted) { paintPart(p, r?.id); throw Error("그 사이 내용이 바뀌어 화면을 새로 고쳤습니다. 확인한 뒤 다시 출력하세요."); }
       await buildPaper(p, r, paper, orient, v.hist);
-      const name = ["수입검사기준서", p.part_no, carsOf(p.car_model).length > 1 ? `${carsOf(p.car_model)[0]} 외 ${carsOf(p.car_model).length - 1}` : p.car_model, p.std_rev && `개정${p.std_rev}`].filter(Boolean).join("_");
-      await api(`/native/print?${new URLSearchParams({ to: kind, paper, orient, name })}`);
+      await api(`/native/print?${new URLSearchParams({ to: kind, paper, orient, name: fileName(p) })}`);
     }, { submit: "PDF로 저장" });
   $("button.main", f).insertAdjacentHTML("afterend", `<button type="button" id="toprinter">프린터로 인쇄</button>`);
   $("#toprinter").onclick = () => { to = "printer"; f.requestSubmit(); };

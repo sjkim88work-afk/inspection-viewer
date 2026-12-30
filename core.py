@@ -21,6 +21,7 @@ from flask import Flask, abort, g, jsonify, request, send_file, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import db
+import excel
 from db import Conflict, NotConnected, Store
 from numbered import make_pdf
 from render import TYPES, render, render_picture
@@ -755,6 +756,18 @@ def create_app(home, folder=None, demo=False):
 
     @app.get("/api/parts/<int:pid>")
     def part(pid):
+        return jsonify(part_full(pid))
+
+    @app.post("/api/export")
+    def export():
+        """고른 기준서를 엑셀로 만든다. 저장하지 않지만 한꺼번에 가져가는 일이라 등록·개정 권한이 필요하다."""
+        ids = body().get("ids")
+        if not isinstance(ids, list) or not ids or not all(type(i) is int for i in ids):
+            raise Bad("내보낼 기준서가 없습니다.")
+        return send_file(io.BytesIO(excel.book([part_full(i) for i in dict.fromkeys(ids)])), as_attachment=True, download_name="수입검사기준서.xlsx",
+                         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    def part_full(pid):
         p = one("SELECT * FROM parts WHERE id=?", pid, missing="검사기준서를 찾을 수 없습니다.")
         minors = {r["no"]: r["minor"] for r in added("SELECT no,minor FROM item_minors WHERE part_id=?", pid)}
         p["items"] = [{**i, "minor": minors.get(i["no"], "")} for i in rows("SELECT * FROM items WHERE part_id=? ORDER BY no", pid)]
@@ -775,7 +788,7 @@ def create_app(home, folder=None, demo=False):
             p["spec_checked"] = not p["items"] or p["checked_rev_id"] == d["revs"][0]["id"]
             p["variants"] = rows("""SELECT id,part_no,car_model FROM parts WHERE drawing_id=? AND
                                     (status<>'폐지' OR id=?) ORDER BY car_model,part_no""", d["id"], pid)
-        return jsonify(p)
+        return p
 
     def part_majors(pid):
         """설정의 대분류에, 설정에서는 빠졌지만 이 기준서가 이미 쓰는 것을 더한다."""
